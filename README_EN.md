@@ -1,5 +1,9 @@
 # VideoTranscript
 
+[![Release](https://img.shields.io/github/v/release/roclee2692/VideoTranscript?label=Release)](https://github.com/roclee2692/VideoTranscript/releases/latest)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20Chrome%20%7C%20Edge%20%7C%20Firefox%20%7C%20Web%20%2F%20Docker-brightgreen)](https://github.com/roclee2692/VideoTranscript/releases/latest)
+
 [中文文档](./README.md) | [Latest Releases](https://github.com/roclee2692/VideoTranscript/releases/latest) | [Browser Extension Install Guide](./docs/EXTENSION_INSTALL.md) | [Self-Hosting Guide](./docs/SELF_HOSTING.md) | [Contributing](./CONTRIBUTING.md) | [Third-Party Licenses](./THIRD_PARTY_LICENSES.md) | [Test Report](./TEST_REPORT.md)
 
 Free, open-source (**GPL-3.0**), local-first, ad-free, paywall-free video subtitle library, curated comment extractor, and AI watch-decision assistant for **Bilibili** and **YouTube**.
@@ -65,3 +69,9 @@ Grab prebuilt artifacts directly from [GitHub Releases](https://github.com/rocle
 ## License
 
 Licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](./LICENSE) and [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md).
+
+---
+
+## Keywords
+
+YouTube Transcript Extractor · YouTube Subtitle Downloader · Bilibili Subtitle Extractor · Bilibili CC & AI Captions · Video to Text · Long Video AI Summary · Comment Curation & Analysis · Multi-Video Comparison Prompt · Clickbait Detector · Android Subtitle Library · Chrome / Edge / Firefox Extension · Self-Hosted `yt-dlp` Web App · Local-First · Open Source (GPL-3.0) · B站字幕提取 · 油管字幕下载 · 视频AI总结助手

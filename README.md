@@ -1,5 +1,9 @@
 # VideoTranscript
 
+[![Release](https://img.shields.io/github/v/release/roclee2692/VideoTranscript?label=Release)](https://github.com/roclee2692/VideoTranscript/releases/latest)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
+[![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20Chrome%20%7C%20Edge%20%7C%20Firefox%20%7C%20Web%20%2F%20Docker-brightgreen)](https://github.com/roclee2692/VideoTranscript/releases/latest)
+
 [English Documentation](./README_EN.md) | [发行版下载 (Releases)](https://github.com/roclee2692/VideoTranscript/releases/latest) | [浏览器扩展安装指南](./docs/EXTENSION_INSTALL.md) | [Web 自部署指南](./docs/SELF_HOSTING.md) | [参与贡献](./CONTRIBUTING.md) | [第三方许可清单](./THIRD_PARTY_LICENSES.md) | [真实测试报告](./TEST_REPORT.md)
 
 免费、开源（GPL-3.0）、本地优先、无广告、无付费墙的视频字幕提取、资料库管理与 AI 观看决策助手。
@@ -97,3 +101,9 @@ docker compose up -d
 ## 许可证
 
 本项目遵循 **GNU General Public License v3.0 (GPL-3.0)** 开源协议，详见 [LICENSE](./LICENSE) 与 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。
+
+---
+
+## 相关关键词 / Keywords
+
+B站字幕提取 · Bilibili 字幕下载 · YouTube 字幕提取 · 油管字幕下载 · 视频字幕资料库 · 视频转文字 · 长视频 AI 总结 · 视频评论区提取与分析 · 多视频对比总结 · 标题党识别 · 免费开源安卓字幕软件 · 浏览器字幕扩展 · 自部署字幕提取 · `yt-dlp` Android · YouTube Transcript Extractor · Bilibili Subtitle Downloader · AI Video Summarizer · Local-First Video Knowledge Library
