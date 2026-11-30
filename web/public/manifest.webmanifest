@@ -1,0 +1,9 @@
+{
+  "name": "VideoTranscript Web",
+  "short_name": "VideoTranscript",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1d4ed8",
+  "description": "本地优先的视频字幕资料库、多视频联合提示词拼接与可选自部署提取端"
+}

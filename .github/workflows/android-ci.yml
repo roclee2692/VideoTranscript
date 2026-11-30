@@ -1,0 +1,55 @@
+name: Android CI & ARM64 Build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Verify bundled yt-dlp binary exists
+        run: |
+          test -s engine/youtube/src/main/res/raw/ytdlp
+          sha256sum engine/youtube/src/main/res/raw/ytdlp
+
+      - name: Run all unit and integration tests
+        run: |
+          chmod +x ./gradlew
+          ./gradlew --no-daemon \
+            :core:model:test \
+            :core:link:test \
+            :core:transcript:test \
+            :engine:bilibili:test \
+            :engine:youtube:testDebugUnitTest \
+            :app:testDebugUnitTest
+
+      - name: Build ARM64 Release & Debug APKs
+        run: |
+          ./gradlew --no-daemon :app:assembleRelease :app:assembleDebug
+
+      - name: Upload ARM64 APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: VideoTranscript-arm64-apks
+          path: |
+            app/build/outputs/apk/release/*arm64-v8a*.apk
+            app/build/outputs/apk/debug/*arm64-v8a*.apk
+          if-no-files-found: error

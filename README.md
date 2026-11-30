@@ -1,0 +1,99 @@
+# VideoTranscript
+
+[English Documentation](./README_EN.md) | [发行版下载 (Releases)](https://github.com/roclee2692/VideoTranscript/releases/latest) | [浏览器扩展安装指南](./docs/EXTENSION_INSTALL.md) | [Web 自部署指南](./docs/SELF_HOSTING.md) | [参与贡献](./CONTRIBUTING.md) | [第三方许可清单](./THIRD_PARTY_LICENSES.md) | [真实测试报告](./TEST_REPORT.md)
+
+免费、开源（GPL-3.0）、本地优先、无广告、无付费墙的视频字幕提取、资料库管理与 AI 观看决策助手。
+
+> **核心理念**：不是鼓励你看更多视频，而是帮你以最低的时间成本判断「值不值得看、该看哪几分钟」，再把干净完整的字幕与精选评论一键交给任意你正在使用的 AI 工具。
+
+---
+
+## 维护状态与平台定位（透明说明）
+
+| 平台 | 状态 | 定位与维护说明 |
+| :--- | :---: | :--- |
+| **Android 原生客户端** | **主力维护（稳定可用）** | 日常主力平台（Kotlin + Jetpack Compose + Room v4 FTS4 + Android Keystore + 内置 yt-dlp 独立更新），持续优先保证稳定性与体验。 |
+| **跨浏览器扩展（Chrome / Edge / Firefox）** | **实验性基础版** | 基于共享 TypeScript + React + Dexie.js 核心，无后端本地提取 B站/YouTube 字幕与评论。因开发者近期专注准备 IELTS 考试，完成基础可用版后暂缓高频迭代，欢迎社区 PR 或自维护分支。 |
+| **通用 Web 版 + 自部署后端** | **实验性基础版** | 支持纯前端静态运行（导入清洗/资料库/多视频拼接）与 `docker compose up -d` 自部署完整提取（linux/amd64 + linux/arm64）。开发者不承担长期公共服务器与用户 AI 费用。 |
+
+---
+
+## V3 核心能力一览
+
+### 1. Android 端（P0 主力平台）
+- **独立字幕资料库（Room v4 + FTS4 全文检索）**：底部「资料库」页直接驱动于 Room `Flow`，即使首页未点选任何视频也完整展示所有历史记录；支持按标题、标签、字幕正文全文检索，以及按最近提取 / 最近使用 / 标题 / 字数排序；同视频不同分 P 与语言轨道独立识别不覆盖。
+- **高效整理与安全批量管理**：
+  - 左滑删除（Snackbar 一键撤销）、右滑重点收藏；每条卡片提供可见 `⋮` 菜单作为手势替代；
+  - 长按进入多选模式：支持全选/反选、批量收藏、批量待看、批量移入分组、批量打标签、批量导出与基于稳定 UUID 的精确批量删除（绝不因排序变化误删）；
+  - 删除分组默认**只删分组关系、绝不删视频字幕**。
+- **多视频联合处理**：选中多个视频或整组，自由勾选字幕/精选评论/元数据/已有分析/模板，严格隔离每个视频的标题、链接、分 P 与时间戳；显示实时字符与 Token 估算（标注 ±20% 误差）；超长时支持分批复制、Markdown 或 TXT 文件导出。
+- **LRU 自动清理与存储保护（默认关闭）**：
+  - 支持永久保留、按普通记录上限（50 / 100 / 200 / 自定义）或按保存期限（30 / 60 / 90 天 / 自定义）清理；
+  - 重点收藏、待看、手动锁定及正在提取/分析/导出的记录默认受保护，**不计入普通记录上限**；
+  - 仅在用户真实查看、复制、编辑、导出或分析时更新 `lastUsedAtMs`，列表刷新绝不污染 LRU。
+- **简化的默认 AI 交互（免登录 / 免 API Key）**：
+  - 内置 **11 套可编辑分析模板**（默认综合决策、核心总结、深度分析、精选评论、事实核查、标题党识别、观看价值、目的匹配、关键片段、多视频对比、学习笔记）；
+  - 一键拼接提示词 + 字幕 + 精选评论 → 直接分享或复制并跳转本机原生 AI 客户端（豆包、千问、DeepSeek、腾讯元宝、Kimi、ChatGPT、Gemini、Claude、Grok、NotebookLM、系统分享）；超长文本自动转文件分享防截断；
+  - 保留**可选**应用内 DeepSeek / OpenAI 兼容 API 直连（带连接测试、错误自愈与每日调用上限）。
+- **跨端 JSON 资料交换（Schema v1）**：与浏览器扩展、Web 端互通，无需账号系统和云同步。
+
+### 2. 跨浏览器扩展（P1 · `browser-extension/`）
+- 单套 TypeScript + React + Dexie.js 源码同时构建 **Chrome/Edge MV3** 与 **Firefox MV3** 安装包；
+- 本地提取 B站（WBI 字幕 + 评论）与 YouTube（InnerTube 字幕 + 可选 Data API v3 评论 / 可选自部署后端）；
+- 支持时间戳点击跳转播放、本地资料库、分组、多视频联合拼接、11 套模板一键复制、TXT/MD/JSON 导出及可选 API 调用。
+- 详见 [浏览器扩展安装指南](./docs/EXTENSION_INSTALL.md)。
+
+### 3. 通用 Web 版与自部署（P2 · `web/` + `backend/`）
+- **纯前端模式**：零后端即可导入 SRT/VTT/JSON/TXT 字幕与评论、自动清洗去重、规则精选、Dexie.js 本地存储、多视频联合提示词拼接与跨端 JSON 导入导出；
+- **自部署完整模式**：FastAPI + `yt-dlp` + B站 WBI 后端，内置防 SSRF 域名白名单、任务取消与超时控制、可选 `ACCESS_TOKEN` 鉴权；一条 `docker compose up -d` 本地启动（默认仅绑定 `127.0.0.1:8765`）。
+- 详见 [Web 自部署指南](./docs/SELF_HOSTING.md)。
+
+---
+
+## 快速开始
+
+### Android 构建
+```bash
+./gradlew :app:testDebugUnitTest :app:assembleRelease
+# 产物：app/build/outputs/apk/release/app-arm64-v8a-release.apk
+```
+
+### 浏览器扩展构建
+```bash
+cd packages/shared-core && npm install && npm test
+cd ../../browser-extension && npm install && npm run build
+# 产物：browser-extension/dist/videotranscript-extension-chromium.zip
+#      browser-extension/dist/videotranscript-extension-firefox.zip
+```
+
+### Web 自部署一键启动
+```bash
+cp .env.example .env
+docker compose up -d
+# 打开 http://127.0.0.1:8765
+```
+
+---
+
+## 发行版下载（Releases）
+
+前往 [GitHub Releases](https://github.com/roclee2692/VideoTranscript/releases/latest) 直接下载预构建安装包：
+
+- **Android ARM64 安装包**：`VideoTranscript-v3.0.0-arm64-v8a-release.apk`
+- **Chrome / Edge 浏览器扩展**：`videotranscript-extension-chromium-v3.0.0.zip`（见 [安装指南](./docs/EXTENSION_INSTALL.md)）
+- **Firefox 浏览器扩展**：`videotranscript-extension-firefox-v3.0.0.zip`（见 [安装指南](./docs/EXTENSION_INSTALL.md)）
+
+---
+
+## 开发者、开源贡献与捐赠支持
+
+- **开发者**：Raelon Veritas Lee ([@roclee2692](https://github.com/roclee2692))
+- **项目主页与分享链接**：`https://github.com/roclee2692/VideoTranscript`
+- **欢迎参与开源共建**：欢迎提交 Issue、分享优质提示词模板，或直接提交 Pull Request（详见 [CONTRIBUTING.md](./CONTRIBUTING.md)）。
+- **自愿捐赠支持**：本软件永久免费开源、无广告、无付费墙。如果它帮你省下了不少时间，欢迎点亮 Star 或通过 [GitHub Sponsors](https://github.com/sponsors/roclee2692) 自愿赞助支持持续维护。
+
+---
+
+## 许可证
+
+本项目遵循 **GNU General Public License v3.0 (GPL-3.0)** 开源协议，详见 [LICENSE](./LICENSE) 与 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。

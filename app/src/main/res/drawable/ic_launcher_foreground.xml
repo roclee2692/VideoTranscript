@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimal original VideoTranscript icon: play triangle + transcript lines -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,30 L56,45 L30,60 Z" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M62,36 L80,36 L80,42 L62,42 Z" />
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M62,48 L80,48 L80,54 L62,54 Z" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M30,68 L80,68 L80,74 L30,74 Z" />
+    <path
+        android:fillColor="#DBEAFE"
+        android:pathData="M30,79 L68,79 L68,85 L30,85 Z" />
+</vector>

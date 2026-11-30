@@ -1,0 +1,75 @@
+name: Web App, Backend Tests & Multi-Arch Docker Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "packages/shared-core/**"
+      - "web/**"
+      - "backend/**"
+      - "Dockerfile"
+      - "docker-compose.yml"
+  pull_request:
+    paths:
+      - "packages/shared-core/**"
+      - "web/**"
+      - "backend/**"
+      - "Dockerfile"
+  workflow_dispatch:
+
+jobs:
+  test-web-and-backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build Web frontend
+        run: |
+          cd packages/shared-core && npm install && npm test
+          cd ../../web && npm install && npm run typecheck && npm run build
+      - name: Test FastAPI backend
+        working-directory: backend
+        run: |
+          pip install -r requirements.txt
+          PYTHONPATH=. pytest -v tests/test_backend.py
+      - name: Upload static pure-frontend demo artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: videotranscript-web-static
+          path: web/dist
+
+  docker-multiarch:
+    needs: test-web-and-backend
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: Log in to GHCR (only on push to main/tags)
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build multi-arch (linux/amd64 & linux/arm64) image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name == 'push' }}
+          tags: |
+            ghcr.io/${{ github.repository_owner }}/videotranscript-web:latest
+            ghcr.io/${{ github.repository_owner }}/videotranscript-web:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

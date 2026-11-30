@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "VideoTranscript — 字幕提取与 AI 观看决策助手",
+  "version": "3.0.0",
+  "description": "本地提取 B站/YouTube 真实字幕与精选评论，管理多视频资料库，一键拼接 11 套 AI 分析模板并复制。",
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": [
+    "https://*.bilibili.com/*",
+    "https://api.bilibili.com/*",
+    "https://aisubtitle.hdslb.com/*",
+    "https://*.hdslb.com/*",
+    "https://*.youtube.com/*",
+    "https://www.googleapis.com/*"
+  ],
+  "optional_host_permissions": ["http://localhost/*", "http://127.0.0.1/*", "https://*/*"],
+  "background": {
+    "scripts": ["background.js"],
+    "type": "module"
+  },
+  "sidebar_action": {
+    "default_panel": "panel.html",
+    "default_title": "VideoTranscript",
+    "default_icon": {
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png"
+    }
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "videotranscript@roclee2692.github.io",
+      "strict_min_version": "115.0"
+    }
+  },
+  "action": {
+    "default_popup": "panel.html",
+    "default_title": "VideoTranscript",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.bilibili.com/video/*",
+        "https://*.youtube.com/watch*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
