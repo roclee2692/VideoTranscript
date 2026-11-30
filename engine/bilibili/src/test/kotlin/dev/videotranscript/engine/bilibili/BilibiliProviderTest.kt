@@ -1,0 +1,175 @@
+package dev.videotranscript.engine.bilibili
+
+import dev.videotranscript.core.model.ExtractionRequest
+import dev.videotranscript.core.model.ResolvedVideoLink
+import dev.videotranscript.core.model.SubtitleErrorType
+import dev.videotranscript.core.model.SubtitleExtractionException
+import dev.videotranscript.core.model.VideoPlatform
+import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+
+class BilibiliProviderTest {
+
+    private lateinit var server: MockWebServer
+
+    @Before
+    fun setUp() {
+        server = MockWebServer()
+        server.start()
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun `extracts multipart page 2 manual subtitle with buvid3 and wbi signing`() = runTest {
+        val subUrl = server.url("/sub/zh.json").toString()
+        var capturedCidParam: String? = null
+        var capturedHasWrid = false
+        var capturedCookie: String? = null
+
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/x/frontend/finger/spi") -> MockResponse().setBody(
+                        """{"code":0,"data":{"b_3":"TEST_B3","b_4":"TEST_B4"}}""",
+                    )
+                    path.startsWith("/x/web-interface/nav") -> MockResponse().setBody(
+                        """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}""",
+                    )
+                    path.startsWith("/x/web-interface/view") -> MockResponse().setBody(
+                        """
+                        {
+                          "code": 0,
+                          "data": {
+                            "bvid": "BV1xx411c7mD",
+                            "aid": 12345,
+                            "cid": 1001,
+                            "title": "合集教程",
+                            "pages": [
+                              {"cid": 1001, "page": 1, "part": "第一讲"},
+                              {"cid": 2002, "page": 2, "part": "第二讲"}
+                            ]
+                          }
+                        }
+                        """.trimIndent(),
+                    )
+                    path.startsWith("/x/player/wbi/v2") -> {
+                        capturedCidParam = request.requestUrl?.queryParameter("cid")
+                        capturedHasWrid = !request.requestUrl?.queryParameter("w_rid").isNullOrBlank()
+                        capturedCookie = request.getHeader("Cookie")
+                        MockResponse().setBody(
+                            """
+                            {
+                              "code": 0,
+                              "data": {
+                                "need_login_subtitle": false,
+                                "subtitle": {
+                                  "subtitles": [
+                                    {"lan": "ai-zh", "lan_doc": "中文（自动生成）", "ai_type": 1, "subtitle_url": "$subUrl"},
+                                    {"lan": "zh-CN", "lan_doc": "中文（简体）", "ai_type": 0, "subtitle_url": "$subUrl"}
+                                  ]
+                                }
+                              }
+                            }
+                            """.trimIndent(),
+                        )
+                    }
+                    path.startsWith("/sub/zh.json") -> MockResponse().setBody(
+                        """{"body":[{"from":0.0,"to":2.0,"content":"第二讲正式开始。"}]}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val provider = BilibiliProvider(
+            apiBaseUrl = server.url("").toString().trimEnd('/'),
+        )
+        val result = provider.extract(
+            ExtractionRequest(
+                link = ResolvedVideoLink(
+                    platform = VideoPlatform.BILIBILI,
+                    canonicalUrl = "https://www.bilibili.com/video/BV1xx411c7mD?p=2",
+                    videoId = "BV1xx411c7mD",
+                    pageNumber = 2,
+                ),
+            ),
+        )
+
+        assertEquals("2002", capturedCidParam)
+        assertTrue(capturedHasWrid)
+        assertTrue(capturedCookie.orEmpty().contains("buvid3=TEST_B3"))
+        assertEquals("zh-CN", result.languageCode)
+        assertFalse(result.isAutoGenerated)
+        assertEquals("第二讲正式开始。", result.cleanText)
+        assertTrue(result.title.contains("P2 第二讲"))
+        assertEquals(2, result.availableParts.size)
+        assertEquals(1, result.availableParts[0].page)
+        assertEquals("第一讲", result.availableParts[0].title)
+        assertEquals(1001L, result.availableParts[0].cid)
+        assertEquals(2, result.availableParts[1].page)
+        assertEquals("第二讲", result.availableParts[1].title)
+        assertEquals(2002L, result.availableParts[1].cid)
+    }
+
+    @Test
+    fun `distinguishes AUTH_REQUIRED when need_login_subtitle is true vs NO_SUBTITLES when false`() = runTest {
+        var needLoginFlag = true
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/x/frontend/finger/spi") -> MockResponse().setBody("""{"code":0,"data":{"b_3":"B3","b_4":"B4"}}""")
+                    path.startsWith("/x/web-interface/nav") -> MockResponse().setBody(
+                        """{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}""",
+                    )
+                    path.startsWith("/x/web-interface/view") -> MockResponse().setBody(
+                        """{"code":0,"data":{"bvid":"BV1test12345","aid":99,"cid":199,"title":"测试视频","pages":[{"cid":199,"page":1,"part":"P1"}]}}""",
+                    )
+                    path.startsWith("/x/player/wbi/v2") -> MockResponse().setBody(
+                        """{"code":0,"data":{"need_login_subtitle":$needLoginFlag,"subtitle":{"subtitles":[]}}}""",
+                    )
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val provider = BilibiliProvider(apiBaseUrl = server.url("").toString().trimEnd('/'))
+        val req = ExtractionRequest(
+            link = ResolvedVideoLink(
+                platform = VideoPlatform.BILIBILI,
+                canonicalUrl = "https://www.bilibili.com/video/BV1test12345",
+                videoId = "BV1test12345",
+            ),
+        )
+
+        try {
+            provider.extract(req)
+            fail("Expected AUTH_REQUIRED")
+        } catch (e: SubtitleExtractionException) {
+            assertEquals(SubtitleErrorType.AUTH_REQUIRED, e.errorType)
+        }
+
+        needLoginFlag = false
+        try {
+            provider.extract(req)
+            fail("Expected NO_SUBTITLES")
+        } catch (e: SubtitleExtractionException) {
+            assertEquals(SubtitleErrorType.NO_SUBTITLES, e.errorType)
+        }
+    }
+}

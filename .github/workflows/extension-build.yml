@@ -1,0 +1,35 @@
+name: Build Browser Extensions (Chrome / Edge / Firefox)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "packages/shared-core/**"
+      - "browser-extension/**"
+  pull_request:
+    paths:
+      - "packages/shared-core/**"
+      - "browser-extension/**"
+  workflow_dispatch:
+
+jobs:
+  build-extension:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Test shared-core
+        working-directory: packages/shared-core
+        run: npm install && npm test
+      - name: Typecheck & build Chrome/Edge + Firefox bundles
+        working-directory: browser-extension
+        run: npm install && npm run typecheck && npm run build
+      - name: Upload Chromium & Firefox extension zips
+        uses: actions/upload-artifact@v4
+        with:
+          name: videotranscript-browser-extensions
+          path: |
+            browser-extension/dist/videotranscript-extension-chromium.zip
+            browser-extension/dist/videotranscript-extension-firefox.zip

@@ -1,0 +1,14 @@
+{
+  "name": "@videotranscript/shared-core",
+  "version": "3.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "scripts": {
+    "test": "node --experimental-strip-types --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "dexie": "^4.0.11"
+  }
+}

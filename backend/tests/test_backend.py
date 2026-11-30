@@ -1,0 +1,55 @@
+"""Backend unit & API integration tests (SSRF guard, subtitle cleaning, comment curation, FastAPI routes)."""
+from __future__ import annotations
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.extractors import curate_comments, deduplicate_cues, parse_vtt_or_json3
+from app.main import app
+from app.url_guard import extract_and_validate_video_url
+
+
+def test_url_guard_allows_official_video_hosts_and_blocks_ssrf() -> None:
+    u1, p1 = extract_and_validate_video_url("分享视频 https://www.youtube.com/watch?v=jKpwmBlrVkM 给朋友")
+    assert p1 == "YOUTUBE"
+    assert "youtube.com" in u1
+
+    u2, p2 = extract_and_validate_video_url("https://b23.tv/VIXY4Lv")
+    assert p2 == "BILIBILI"
+
+    for bad in [
+        "http://127.0.0.1:8080/admin",
+        "http://169.254.169.254/latest/meta-data/",
+        "https://evil.example.com/watch?v=123",
+        "file:///etc/passwd",
+    ]:
+        with pytest.raises(ValueError):
+            extract_and_validate_video_url(bad)
+
+
+def test_subtitle_cleaning_and_comment_curation() -> None:
+    vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n你好世界\n\n00:00:02.000 --> 00:00:04.000\n你好世界今天测一下"
+    cues, clean = deduplicate_cues(parse_vtt_or_json3(vtt))
+    assert len(cues) == 1
+    assert "今天测一下" in clean
+
+    curated = curate_comments([
+        {"commentId": "1", "text": "25万页是玩笑话", "likes": 200, "isPinned": True, "author": "@Author"},
+        {"commentId": "2", "text": "加微信免费领资料", "likes": 999, "author": "Spam"},
+        {"commentId": "3", "text": "其实 04:12 的成本数据错了", "likes": 3, "author": "Fact"},
+    ])
+    assert [c["commentId"] for c in curated] == ["1", "3"]
+
+
+def test_fastapi_health_and_validation() -> None:
+    client = TestClient(app)
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    assert r.json()["status"] == "ok"
+
+    bad = client.post("/api/extract", json={"url": "http://127.0.0.1:9999/secret"})
+    assert bad.status_code == 400
+    assert "禁止" in bad.json()["detail"]
+
+    missing = client.get("/api/tasks/nonexistent")
+    assert missing.status_code == 404

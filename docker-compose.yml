@@ -1,0 +1,21 @@
+services:
+  videotranscript:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: videotranscript-web:latest
+    container_name: videotranscript-web
+    restart: unless-stopped
+    # Safe local-only default binding; do NOT expose unauthenticated to 0.0.0.0 without ACCESS_TOKEN + HTTPS
+    ports:
+      - "127.0.0.1:${PORT:-8765}:8765"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=8765
+    volumes:
+      - videotranscript_data:/data
+
+volumes:
+  videotranscript_data:
