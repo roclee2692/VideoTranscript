@@ -113,4 +113,41 @@ class LinkResolverTest {
             assertTrue(e.diagnostic.detail.contains("timeout"))
         }
     }
+
+    @Test
+    fun `v3_1_0 hardening handles preceding channel url, offline b23 explicit BV, trailing exclamation, and rejects false AV tokens`() = runTest {
+        val offlineResolver = LinkResolver(
+            object : RedirectResolver {
+                override suspend fun resolveSingleHop(url: String): String? {
+                    throw IOException("offline")
+                }
+            },
+        )
+
+        // Non-video channel link before real video link must NOT abort resolution
+        val withPrefixSpace = offlineResolver.resolve(
+            "关注UP主 https://space.bilibili.com/12345 推荐视频 https://www.bilibili.com/video/BV1xx411c7mD!",
+        )
+        assertEquals(VideoPlatform.BILIBILI, withPrefixSpace.platform)
+        assertEquals("BV1xx411c7mD", withPrefixSpace.videoId)
+
+        // Trailing ASCII '!' on YouTube URL stripped cleanly
+        val ytExclaim = offlineResolver.resolve("Check this out https://youtu.be/dQw4w9WgXcQ!")
+        assertEquals(VideoPlatform.YOUTUBE, ytExclaim.platform)
+        assertEquals("dQw4w9WgXcQ", ytExclaim.videoId)
+
+        // Explicit BV on b23.tv resolves locally even if offline
+        val offlineShort = offlineResolver.resolve("https://b23.tv/BV1xx411c7mD")
+        assertEquals("BV1xx411c7mD", offlineShort.videoId)
+
+        // False positive AV tokens & non-positive aid rejected
+        for (invalid in listOf("AV100fps video benchmark", "https://www.bilibili.com/video/?aid=0", "https://www.bilibili.com/video/?aid=-5")) {
+            try {
+                offlineResolver.resolve(invalid)
+                fail("Expected UNRECOGNIZED_LINK for $invalid")
+            } catch (e: SubtitleExtractionException) {
+                assertEquals(SubtitleErrorType.UNRECOGNIZED_LINK, e.errorType)
+            }
+        }
+    }
 }

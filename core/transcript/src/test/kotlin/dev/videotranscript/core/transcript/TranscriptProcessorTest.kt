@@ -154,4 +154,33 @@ class TranscriptProcessorTest {
         }
         assertEquals(longBody, reconstructed)
     }
+
+    @Test
+    fun `v3_1_0 parser hardening handles SRV3 pen and self-closing tags, 1-digit hour VTT, whitespace SRT separators, and single-pass entities`() {
+        val srv3 = """
+            <timedtext format="3">
+              <head><pen id="1" fc="#CCCCCC" et="4" /></head>
+              <body>
+                <p t="1000" d="500"/>
+                <p d="1500" t="2000"><s>Real cue &amp;lt;1&amp;gt;</s></p>
+              </body>
+            </timedtext>
+        """.trimIndent()
+        val srv3Cues = SubtitleParsers.parse(srv3, RawSubtitleFormat.YOUTUBE_XML)
+        assertEquals(1, srv3Cues.size)
+        assertEquals(2000L, srv3Cues[0].startMs)
+        assertEquals(3500L, srv3Cues[0].endMs)
+        assertEquals("Real cue &lt;1&gt;", srv3Cues[0].text)
+
+        val vttOneDigitHour = "WEBVTT\n\n1:02:03.456 --> 1:02:05.789\nLong talk cue"
+        val vttCues = SubtitleParsers.parse(vttOneDigitHour, RawSubtitleFormat.VTT)
+        assertEquals(1, vttCues.size)
+        assertEquals(3_723_456L, vttCues[0].startMs)
+
+        val srtSpaceSep = "1\n00:00:01.000 --> 00:00:03.000\nFirst\n   \n2\n00:00:04,000 --> 00:00:06,000\nSecond"
+        val srtCues = SubtitleParsers.parse(srtSpaceSep, RawSubtitleFormat.SRT)
+        assertEquals(2, srtCues.size)
+        assertEquals("First", srtCues[0].text)
+        assertEquals("Second", srtCues[1].text)
+    }
 }

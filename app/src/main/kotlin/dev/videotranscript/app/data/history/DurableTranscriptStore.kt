@@ -23,7 +23,7 @@ class DurableTranscriptStore(
     ): SavedTrackTranscript = withContext(Dispatchers.IO) {
         val safeTaskId = sanitizeSegment(taskId)
         val safeLang = sanitizeSegment(track.languageCode.ifBlank { "default" })
-        val taskDir = File(rootDir, safeTaskId).apply { mkdirs() }
+        val taskDir = resolveSafeTaskDir(safeTaskId).apply { mkdirs() }
 
         val rawFile = File(taskDir, "raw_${safeLang}.${track.rawFormat.extension}")
         val cleanFile = File(taskDir, "clean_${safeLang}.txt")
@@ -56,7 +56,8 @@ class DurableTranscriptStore(
     }
 
     suspend fun deleteTaskFiles(taskId: String) = withContext(Dispatchers.IO) {
-        val taskDir = File(rootDir, sanitizeSegment(taskId))
+        val safeTaskId = sanitizeSegment(taskId)
+        val taskDir = resolveSafeTaskDir(safeTaskId)
         if (taskDir.exists()) taskDir.deleteRecursively()
     }
 
@@ -69,6 +70,17 @@ class DurableTranscriptStore(
         rootDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
+    private fun resolveSafeTaskDir(safeTaskId: String): File {
+        rootDir.mkdirs()
+        val canonicalRoot = rootDir.canonicalFile
+        val candidate = File(canonicalRoot, safeTaskId)
+        val canonicalCandidate = candidate.canonicalFile
+        if (canonicalCandidate.parentFile != canonicalRoot) {
+            throw SecurityException("Blocked path traversal outside transcript store: $safeTaskId")
+        }
+        return canonicalCandidate
+    }
+
     private fun writeAtomic(target: File, content: String) {
         val tmp = File(target.parentFile, "${target.name}.tmp")
         tmp.writeText(content, Charsets.UTF_8)
@@ -78,6 +90,11 @@ class DurableTranscriptStore(
         }
     }
 
-    private fun sanitizeSegment(raw: String): String =
-        raw.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifBlank { "item" }
+    internal fun sanitizeSegment(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trimStart('.')
+            .take(80)
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "item" else cleaned
+    }
 }

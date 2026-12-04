@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   BUILT_IN_TEMPLATES,
   VideoTranscriptDexieDB,
@@ -6,10 +6,12 @@ import {
   composeSingleVideoMaterial,
   deleteCollectionKeepVideos,
   deriveRecordStatus,
+  detectVideoFromUrl,
   estimateTokens,
   exportTransferBundle,
   formatClock,
   importTransferBundle,
+  isLoopbackBaseUrl,
   runOptionalLlmChat,
   testOptionalLlmConnection,
   type LibraryCollection,
@@ -17,10 +19,89 @@ import {
 } from "@shared/index.ts";
 
 const db = new VideoTranscriptDexieDB("VideoTranscriptExtensionDB");
-const extApi: typeof chrome =
-  typeof (globalThis as { browser?: typeof chrome }).browser !== "undefined"
-    ? (globalThis as unknown as { browser: typeof chrome }).browser
-    : chrome;
+const hasBrowserPromiseApi = typeof (globalThis as { browser?: typeof chrome }).browser !== "undefined";
+const extApi: typeof chrome = hasBrowserPromiseApi
+  ? (globalThis as unknown as { browser: typeof chrome }).browser
+  : chrome;
+
+function storageLocalGet(keys: string[]): Promise<Record<string, any>> {
+  if (!extApi.storage?.local) return Promise.resolve({});
+  if (hasBrowserPromiseApi) {
+    return (extApi.storage.local.get as unknown as (k: string[]) => Promise<Record<string, any>>)(keys);
+  }
+  return new Promise((resolve) => extApi.storage.local.get(keys, (res) => resolve(res ?? {})));
+}
+
+function storageLocalSet(items: Record<string, any>): Promise<void> {
+  if (!extApi.storage?.local) return Promise.resolve();
+  if (hasBrowserPromiseApi) {
+    return (extApi.storage.local.set as unknown as (i: Record<string, any>) => Promise<void>)(items);
+  }
+  return new Promise((resolve) => extApi.storage.local.set(items, () => resolve()));
+}
+
+function storageLocalRemove(keys: string[]): Promise<void> {
+  if (!extApi.storage?.local) return Promise.resolve();
+  if (hasBrowserPromiseApi) {
+    return (extApi.storage.local.remove as unknown as (k: string[]) => Promise<void>)(keys);
+  }
+  return new Promise((resolve) => extApi.storage.local.remove(keys, () => resolve()));
+}
+
+function tabsQueryActive(): Promise<chrome.tabs.Tab[]> {
+  if (!extApi.tabs?.query) return Promise.resolve([]);
+  const queryInfo = { active: true, currentWindow: true };
+  if (hasBrowserPromiseApi) {
+    return (extApi.tabs.query as unknown as (q: typeof queryInfo) => Promise<chrome.tabs.Tab[]>)(queryInfo);
+  }
+  return new Promise((resolve) => extApi.tabs.query(queryInfo, (tabs) => resolve(tabs ?? [])));
+}
+
+function tabsSendMessage<T = any>(tabId: number, payload: unknown): Promise<T | null> {
+  if (!extApi.tabs?.sendMessage) return Promise.resolve(null);
+  if (hasBrowserPromiseApi) {
+    return (extApi.tabs.sendMessage as unknown as (id: number, msg: unknown) => Promise<T>)(tabId, payload).catch(
+      () => null,
+    );
+  }
+  return new Promise((resolve) => {
+    extApi.tabs.sendMessage(tabId, payload, (resp) => {
+      if (extApi.runtime?.lastError) resolve(null);
+      else resolve((resp as T) ?? null);
+    });
+  });
+}
+
+function runtimeSendMessage<T = any>(payload: unknown): Promise<{ data?: T; error?: string }> {
+  if (!extApi.runtime?.sendMessage) return Promise.resolve({ error: "扩展运行时不可用" });
+  if (hasBrowserPromiseApi) {
+    return (extApi.runtime.sendMessage as unknown as (msg: unknown) => Promise<T>)(payload)
+      .then((data) => ({ data }))
+      .catch((err) => ({ error: (err as Error)?.message || String(err) }));
+  }
+  return new Promise((resolve) => {
+    extApi.runtime.sendMessage(payload, (resp) => {
+      if (extApi.runtime?.lastError) resolve({ error: extApi.runtime.lastError.message });
+      else resolve({ data: resp as T });
+    });
+  });
+}
+
+async function requestOriginPermissionIfNeeded(rawUrl: string): Promise<void> {
+  const perms = (extApi as unknown as { permissions?: typeof chrome.permissions }).permissions;
+  if (!perms?.request || !rawUrl.trim()) return;
+  try {
+    const u = new URL(rawUrl.trim());
+    const origin = `${u.protocol}//${u.hostname}/*`;
+    if (hasBrowserPromiseApi) {
+      await (perms.request as unknown as (p: { origins: string[] }) => Promise<boolean>)({ origins: [origin] }).catch(() => false);
+    } else {
+      await new Promise<void>((resolve) => perms.request({ origins: [origin] }, () => resolve()));
+    }
+  } catch {
+    // ignore malformed URL or unsupported permission prompt
+  }
+}
 
 interface DetectedVideo {
   platform: "BILIBILI" | "YOUTUBE";
@@ -47,7 +128,8 @@ export function App() {
   const [includeComments, setIncludeComments] = useState(true);
   const [statusMsg, setStatusMsg] = useState("");
   const [warnings, setWarnings] = useState<string[]>([]);
-  const [busy, setBusy] = useState(false);
+  const [extracting, setExtracting] = useState(false);
+  const [llmBusy, setLlmBusy] = useState(false);
 
   // Settings (stored locally in extension storage; zero external telemetry)
   const [ytApiKey, setYtApiKey] = useState("");
@@ -60,33 +142,19 @@ export function App() {
   const [newColName, setNewColName] = useState("");
   const [showImportBox, setShowImportBox] = useState(false);
   const [importJsonDraft, setImportJsonDraft] = useState("");
+  const llmAbortRef = useRef<AbortController | null>(null);
+  const activeRecordIdRef = useRef<string | null>(null);
+  activeRecordIdRef.current = activeRecord?.recordId ?? null;
 
   function detectFromTabUrl(url?: string, title?: string): DetectedVideo | null {
     if (!url) return null;
-    if (url.includes("bilibili.com/video/")) {
-      const bv = url.match(/(BV[A-Za-z0-9]{10,12})/)?.[1];
-      if (!bv) return null;
-      const p = Number(new URL(url).searchParams.get("p") ?? "1") || 1;
-      return {
-        platform: "BILIBILI",
-        videoId: bv,
-        pageNumber: p,
-        title: (title ?? bv).replace(/_哔哩哔哩.*$/, "").trim(),
-        url: p > 1 ? `https://www.bilibili.com/video/${bv}?p=${p}` : `https://www.bilibili.com/video/${bv}`,
-      };
-    }
-    if (url.includes("youtube.com/watch")) {
-      const v = new URL(url).searchParams.get("v");
-      if (!v || !/^[A-Za-z0-9_-]{11}$/.test(v)) return null;
-      return {
-        platform: "YOUTUBE",
-        videoId: v,
-        pageNumber: 1,
-        title: (title ?? v).replace(/\s*-\s*YouTube$/, "").trim(),
-        url: `https://www.youtube.com/watch?v=${v}`,
-      };
-    }
-    return null;
+    const ref = detectVideoFromUrl(url);
+    if (!ref) return null;
+    const cleanTitle =
+      ref.platform === "BILIBILI"
+        ? (title ?? ref.videoId).replace(/_哔哩哔哩.*$/, "").trim()
+        : (title ?? ref.videoId).replace(/\s*-\s*YouTube$/, "").trim();
+    return { ...ref, title: cleanTitle || ref.videoId };
   }
 
   async function refreshDb() {
@@ -98,42 +166,72 @@ export function App() {
     setCollections(cols);
   }
 
+  const refreshActiveTab = useCallback(async () => {
+    try {
+      const tabs = await tabsQueryActive();
+      const activeTab = tabs[0];
+      if (!activeTab?.id) {
+        setDetected(null);
+        return;
+      }
+      const resp = await tabsSendMessage<DetectedVideo>(activeTab.id, { action: "getCurrentVideo" });
+      if (resp?.videoId) {
+        setDetected(resp);
+      } else {
+        setDetected(detectFromTabUrl(activeTab.url, activeTab.title));
+      }
+    } catch {
+      setDetected(null);
+    }
+  }, []);
+
   useEffect(() => {
     refreshDb();
-    extApi.storage?.local?.get(["vt_yt_key", "vt_backend_url", "vt_backend_token", "vt_llm_base", "vt_llm_model", "vt_llm_key"], (res) => {
-      if (res?.vt_yt_key) setYtApiKey(res.vt_yt_key);
-      if (res?.vt_backend_url) setBackendUrl(res.vt_backend_url);
-      if (res?.vt_backend_token) setBackendToken(res.vt_backend_token);
-      if (res?.vt_llm_base) setLlmBaseUrl(res.vt_llm_base);
-      if (res?.vt_llm_model) setLlmModel(res.vt_llm_model);
-      if (res?.vt_llm_key) setLlmApiKey(res.vt_llm_key);
-    });
-    extApi.tabs?.query({ active: true, currentWindow: true }, (tabs) => {
-      const tab = tabs?.[0];
-      const tabId = tab?.id;
-      if (!tabId) return;
-      extApi.tabs.sendMessage(tabId, { action: "getCurrentVideo" }, (resp) => {
-        if (!extApi.runtime.lastError && resp?.videoId) {
-          setDetected(resp);
-        } else {
-          // Fallback for already-open tabs or SPA navigation before content script injection
-          const fallback = detectFromTabUrl(tab.url, tab.title);
-          if (fallback) setDetected(fallback);
-        }
-      });
-    });
-  }, []);
+    storageLocalGet(["vt_yt_key", "vt_backend_url", "vt_backend_token", "vt_llm_base", "vt_llm_model", "vt_llm_key"]).then(
+      (res) => {
+        if (res?.vt_yt_key) setYtApiKey(res.vt_yt_key);
+        if (res?.vt_backend_url) setBackendUrl(res.vt_backend_url);
+        if (res?.vt_backend_token) setBackendToken(res.vt_backend_token);
+        if (res?.vt_llm_base) setLlmBaseUrl(res.vt_llm_base);
+        if (res?.vt_llm_model) setLlmModel(res.vt_llm_model);
+        if (res?.vt_llm_key) setLlmApiKey(res.vt_llm_key);
+      },
+    );
+    refreshActiveTab();
+
+    const onActivated = () => {
+      refreshActiveTab();
+    };
+    const onUpdated = (_tabId: number, changeInfo: chrome.tabs.TabChangeInfo, updatedTab: chrome.tabs.Tab) => {
+      if (updatedTab.active && (changeInfo.url || changeInfo.status === "complete" || changeInfo.title)) {
+        refreshActiveTab();
+      }
+    };
+    extApi.tabs?.onActivated?.addListener(onActivated);
+    extApi.tabs?.onUpdated?.addListener(onUpdated);
+    return () => {
+      extApi.tabs?.onActivated?.removeListener(onActivated);
+      extApi.tabs?.onUpdated?.removeListener(onUpdated);
+      llmAbortRef.current?.abort();
+    };
+  }, [refreshActiveTab]);
+
+  useEffect(() => {
+    llmAbortRef.current?.abort();
+    setLlmResult("");
+  }, [activeRecord?.recordId]);
 
   async function handleExtractCurrent() {
     if (!detected) {
       setStatusMsg("当前标签页不是 B站 或 YouTube 视频播放页。");
       return;
     }
-    setBusy(true);
+    setExtracting(true);
     setWarnings([]);
+    setLlmResult("");
     setStatusMsg(`正在提取 ${detected.platform} 字幕与评论…`);
-    extApi.runtime.sendMessage(
-      {
+    try {
+      const { data: resp, error } = await runtimeSendMessage<{ ok: boolean; data?: any; error?: string }>({
         action: "extractVideo",
         platform: detected.platform,
         videoId: detected.videoId,
@@ -141,43 +239,44 @@ export function App() {
         youtubeApiKey: ytApiKey,
         backendUrl,
         backendToken,
-      },
-      async (resp) => {
-        setBusy(false);
-        if (extApi.runtime.lastError || !resp?.ok) {
-          setStatusMsg(`提取失败：${extApi.runtime.lastError?.message || resp?.error || "未知错误（请检查扩展主机权限）"}`);
-          return;
-        }
-        const { metadata, transcript, comments, warnings: warns } = resp.data;
-        setWarnings(warns ?? []);
-        const now = Date.now();
-        const videoKey = `${metadata.platform}:${metadata.videoId}:p${metadata.pageNumber}`;
-        const existing = await db.records.where("videoKey").equals(videoKey).first();
-        const record: VideoRecord = {
-          recordId: existing?.recordId ?? `ext_${crypto.randomUUID().slice(0, 12)}`,
-          videoKey,
-          metadata,
-          recordStatus: existing?.recordStatus ?? "NORMAL",
-          isFavorite: existing?.isFavorite ?? false,
-          isWatchLater: existing?.isWatchLater ?? false,
-          isLocked: existing?.isLocked ?? false,
-          collectionIds: existing?.collectionIds ?? [],
-          tagNames: existing?.tagNames ?? [],
-          createdAtMs: existing?.createdAtMs ?? now,
-          updatedAtMs: now,
-          lastUsedAtMs: now,
-          transcript: transcript ?? existing?.transcript,
-          comments: comments ?? existing?.comments,
-          analysis: existing?.analysis,
-        };
-        await db.records.put(record);
-        setActiveRecord(record);
-        await refreshDb();
-        setStatusMsg(
-          `提取完成：字幕 ${record.transcript?.wordCount ?? 0} 字 · 精选评论 ${record.comments?.curatedComments?.length ?? 0} 条`,
-        );
-      },
-    );
+      });
+      if (error || !resp?.ok) {
+        setStatusMsg(`提取失败：${error || resp?.error || "未知错误（请检查扩展主机权限）"}`);
+        return;
+      }
+      const { metadata, transcript, comments, warnings: warns } = resp.data;
+      setWarnings(warns ?? []);
+      const now = Date.now();
+      const videoKey = `${metadata.platform}:${metadata.videoId}:p${metadata.pageNumber}`;
+      const existing = await db.records.where("videoKey").equals(videoKey).first();
+      const record: VideoRecord = {
+        recordId: existing?.recordId ?? `ext_${crypto.randomUUID().slice(0, 12)}`,
+        videoKey,
+        metadata,
+        recordStatus: existing?.recordStatus ?? "NORMAL",
+        isFavorite: existing?.isFavorite ?? false,
+        isWatchLater: existing?.isWatchLater ?? false,
+        isLocked: existing?.isLocked ?? false,
+        collectionIds: existing?.collectionIds ?? [],
+        tagNames: existing?.tagNames ?? [],
+        createdAtMs: existing?.createdAtMs ?? now,
+        updatedAtMs: now,
+        lastUsedAtMs: now,
+        transcript: transcript ?? existing?.transcript,
+        comments: comments ?? existing?.comments,
+        analysis: existing?.analysis,
+      };
+      await db.records.put(record);
+      setActiveRecord(record);
+      await refreshDb();
+      setStatusMsg(
+        `提取完成：字幕 ${record.transcript?.wordCount ?? 0} 字 · 精选评论 ${record.comments?.curatedComments?.length ?? 0} 条`,
+      );
+    } catch (e) {
+      setStatusMsg(`提取或保存失败：${(e as Error).message}`);
+    } finally {
+      setExtracting(false);
+    }
   }
 
   const composedSingle = useMemo(() => {
@@ -194,8 +293,32 @@ export function App() {
 
   async function copyText(text: string, label: string) {
     if (!text.trim()) return;
-    await navigator.clipboard.writeText(text);
-    setStatusMsg(`已复制${label}（${text.length} 字符）— 直接粘贴到你正在使用的 AI 即可`);
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error("clipboard unavailable");
+      }
+      setStatusMsg(`已复制${label}（${text.length} 字符）— 直接粘贴到你正在使用的 AI 即可`);
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) {
+          setStatusMsg(`已复制${label}（${text.length} 字符）— 直接粘贴到你正在使用的 AI 即可`);
+        } else {
+          setStatusMsg(`复制${label}失败，请先点击面板使其获得焦点后重试`);
+        }
+      } catch {
+        setStatusMsg(`复制${label}失败，请手动选中复制`);
+      }
+    }
   }
 
   function downloadFile(filename: string, content: string, mime = "text/plain;charset=utf-8") {
@@ -204,8 +327,10 @@ export function App() {
     const a = document.createElement("a");
     a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
   async function handleCopyMultiVideo() {
@@ -224,37 +349,46 @@ export function App() {
   }
 
   async function handleOptionalLlmRun() {
-    if (!composedSingle) return;
-    setBusy(true);
+    if (!composedSingle || !activeRecord) return;
+    llmAbortRef.current?.abort();
+    const controller = new AbortController();
+    llmAbortRef.current = controller;
+    const targetRecordId = activeRecord.recordId;
+    setLlmBusy(true);
     setLlmResult("");
     try {
       const res = await runOptionalLlmChat(
         { baseUrl: llmBaseUrl, apiKey: llmApiKey, model: llmModel },
         "你是一名严谨的视频内容分析与观看决策助手，严格基于提供的数据回答，禁止编造。",
         composedSingle,
+        controller.signal,
       );
+      if (controller.signal.aborted || activeRecordIdRef.current !== targetRecordId) return;
       setLlmResult(res.content);
       setStatusMsg(`可选 API 分析完成（${res.modelUsed}，${res.promptTokens + res.completionTokens} tokens）`);
     } catch (e) {
+      if ((e as Error).name === "AbortError") return;
       setStatusMsg(`可选 API 调用失败：${(e as Error).message}`);
     } finally {
-      setBusy(false);
+      if (llmAbortRef.current === controller) setLlmBusy(false);
     }
   }
 
-  function saveSettings() {
-    extApi.storage?.local?.set(
-      {
-        vt_yt_key: ytApiKey.trim(),
-        vt_backend_url: backendUrl.trim(),
-        vt_backend_token: backendToken.trim(),
-        vt_llm_base: llmBaseUrl.trim(),
-        vt_llm_model: llmModel.trim(),
-        vt_llm_key: llmApiKey.trim(),
-      },
-      () => setStatusMsg("扩展本地设置已保存"),
-    );
+  async function saveSettings() {
+    if (backendUrl.trim()) await requestOriginPermissionIfNeeded(backendUrl);
+    if (llmBaseUrl.trim()) await requestOriginPermissionIfNeeded(llmBaseUrl);
+    await storageLocalSet({
+      vt_yt_key: ytApiKey.trim(),
+      vt_backend_url: backendUrl.trim(),
+      vt_backend_token: backendToken.trim(),
+      vt_llm_base: llmBaseUrl.trim(),
+      vt_llm_model: llmModel.trim(),
+      vt_llm_key: llmApiKey.trim(),
+    });
+    setStatusMsg("扩展本地设置已保存");
   }
+
+  const canRunOptionalLlm = Boolean(llmApiKey.trim() || isLoopbackBaseUrl(llmBaseUrl));
 
   const filteredRecords = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -293,14 +427,20 @@ export function App() {
           <div className="vt-card">
             {detected ? (
               <>
-                <div className="vt-title">{detected.title || detected.videoId}</div>
+                <div className="vt-row-between">
+                  <div className="vt-title">{detected.title || detected.videoId}</div>
+                  <button className="vt-mini" onClick={refreshActiveTab}>刷新页</button>
+                </div>
                 <div className="vt-meta">{detected.platform} · {detected.videoId}{detected.pageNumber > 1 ? ` P${detected.pageNumber}` : ""}</div>
-                <button className="vt-primary" disabled={busy} onClick={handleExtractCurrent}>
-                  {busy ? "正在提取…" : "提取当前视频字幕与评论"}
+                <button className="vt-primary" disabled={extracting} onClick={handleExtractCurrent}>
+                  {extracting ? "正在提取…" : "提取当前视频字幕与评论"}
                 </button>
               </>
             ) : (
-              <div className="vt-meta">请打开 B站 或 YouTube 视频播放页后点击提取，或切换到「资料库」管理已保存记录。</div>
+              <div className="vt-row-between">
+                <div className="vt-meta">请打开 B站 或 YouTube 视频播放页（含 Shorts / Live / av / 稍后再看）后点击提取。</div>
+                <button className="vt-mini" onClick={refreshActiveTab}>刷新检测</button>
+              </div>
             )}
           </div>
 
@@ -329,8 +469,10 @@ export function App() {
                 <button className="vt-primary" onClick={() => copyText(composedSingle, "完整分析材料")}>一键复制完整材料</button>
                 <button onClick={() => downloadFile(`${activeRecord.metadata.videoId}.md`, composedSingle, "text/markdown")}>导出 MD</button>
                 <button onClick={() => downloadFile(`${activeRecord.metadata.videoId}.txt`, activeRecord.transcript?.cleanText ?? "")}>导出 TXT</button>
-                {llmApiKey && (
-                  <button disabled={busy} onClick={handleOptionalLlmRun}>可选 API 分析</button>
+                {canRunOptionalLlm && (
+                  <button disabled={llmBusy} onClick={handleOptionalLlmRun}>
+                    {llmBusy ? "分析中…" : "可选 API 分析"}
+                  </button>
                 )}
               </div>
               {llmResult && <pre className="vt-preview">{llmResult}</pre>}
@@ -343,11 +485,20 @@ export function App() {
                       <div key={idx} className="vt-cue">
                         <button
                           className="vt-ts"
-                          onClick={() => {
-                            extApi.tabs?.query({ active: true, currentWindow: true }, (tabs) => {
-                              const id = tabs?.[0]?.id;
-                              if (id) extApi.tabs.sendMessage(id, { action: "seekVideo", seconds: c.startMs / 1000 });
+                          onClick={async () => {
+                            const tabs = await tabsQueryActive();
+                            const curTab = tabs[0];
+                            if (!curTab?.id) return;
+                            const tabRef = detectVideoFromUrl(curTab.url ?? "");
+                            if (!tabRef || tabRef.videoId !== activeRecord.metadata.videoId) {
+                              setStatusMsg("当前标签页不是该视频播放页，无法跳转时间戳");
+                              return;
+                            }
+                            const res = await tabsSendMessage<{ ok?: boolean }>(curTab.id, {
+                              action: "seekVideo",
+                              seconds: c.startMs / 1000,
                             });
+                            if (!res?.ok) setStatusMsg("未能定位当前页面的视频播放器");
                           }}
                         >
                           {formatClock(c.startMs)}
@@ -548,6 +699,7 @@ export function App() {
                           const now = Date.now();
                           await db.records.update(rec.recordId, { lastUsedAtMs: now });
                           setActiveRecord({ ...rec, lastUsedAtMs: now });
+                          setWarnings([]);
                           refreshDb();
                           setTab("current");
                         }}
@@ -603,7 +755,10 @@ export function App() {
                             next.delete(rec.recordId);
                             setSelectedIds(next);
                           }
-                          if (activeRecord?.recordId === rec.recordId) setActiveRecord(null);
+                          if (activeRecord?.recordId === rec.recordId) {
+                            setActiveRecord(null);
+                            setWarnings([]);
+                          }
                           refreshDb();
                         }}
                       >
@@ -666,10 +821,12 @@ export function App() {
                 测试连接
               </button>
               <button
-                onClick={() => {
+                onClick={async () => {
                   setLlmApiKey("");
                   setYtApiKey("");
-                  extApi.storage?.local?.remove(["vt_llm_key", "vt_yt_key"], () => setStatusMsg("已清除本地保存的 Key"));
+                  setBackendToken("");
+                  await storageLocalRemove(["vt_llm_key", "vt_yt_key", "vt_backend_token"]);
+                  setStatusMsg("已清除本地保存的全部 Key 与令牌");
                 }}
               >
                 清除全部 Key
@@ -680,7 +837,7 @@ export function App() {
           <div className="vt-card">
             <strong>关于、分享与开源共建</strong>
             <div className="vt-meta">
-              VideoTranscript v3.0.2 · GPL-3.0 免费开源 · 开发者：Raelon Veritas Lee (@roclee2692)
+              VideoTranscript v3.1.0 · GPL-3.0 免费开源 · 开发者：Raelon Veritas Lee (@roclee2692)
             </div>
             <div className="vt-meta">
               本地优先、无广告、无付费墙。欢迎 Star、提交 Issue / PR 参与开源共建，或通过 GitHub Sponsors 自愿赞助支持持续维护。
@@ -688,13 +845,12 @@ export function App() {
             <div className="vt-actions">
               <button
                 className="vt-primary"
-                onClick={async () => {
+                onClick={() => {
                   const shareText =
                     "推荐免费开源（GPL-3.0）、本地优先的 B站/YouTube 字幕资料库与 AI 观看决策助手 VideoTranscript：\n" +
                     "项目主页：https://github.com/roclee2692/VideoTranscript\n" +
                     "发行版下载：https://github.com/roclee2692/VideoTranscript/releases/latest";
-                  await navigator.clipboard.writeText(shareText);
-                  setStatusMsg("已复制分享文案与下载链接");
+                  copyText(shareText, "项目分享文案与下载链接");
                 }}
               >
                 复制分享链接

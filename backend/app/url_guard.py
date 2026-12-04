@@ -35,8 +35,9 @@ def extract_and_validate_video_url(raw_input: str) -> tuple[str, str]:
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("出于安全限制，禁止在视频链接中携带用户信息")
 
-    host = (parsed.hostname or "").lower().strip(".")
-    if not host:
+    raw_host = (parsed.hostname or "").lower()
+    host = raw_host.rstrip(".")
+    if not host or "" in host.split("."):
         raise ValueError("无法识别链接域名")
 
     # Block raw IP literals (prevents SSRF to 127.0.0.1, 169.254.169.254, RFC1918, etc.)

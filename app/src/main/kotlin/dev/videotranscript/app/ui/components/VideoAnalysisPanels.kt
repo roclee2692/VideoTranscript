@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -167,7 +168,7 @@ fun CommentsTabPanel(
                 }
             }
         } else {
-            items(displayList, key = { it.commentId + "_" + it.parentId }) { comment ->
+            itemsIndexed(displayList, key = { idx, c -> "${c.commentId}_${c.parentId}_$idx" }) { _, comment ->
                 CommentItemCard(
                     comment = comment,
                     onCopy = { onCopySingleComment(comment) },
@@ -569,7 +570,13 @@ fun AiAnalysisTabPanel(
                             }
 
                             val cs = report.commentSummary
-                            if (cs.mainstreamViews.isNotEmpty() || cs.controversies.isNotEmpty() || cs.potentialErrors.isNotEmpty() || cs.knowledgeSupplements.isNotEmpty()) {
+                            if (cs.mainstreamViews.isNotEmpty() ||
+                                cs.controversies.isNotEmpty() ||
+                                cs.potentialErrors.isNotEmpty() ||
+                                cs.knowledgeSupplements.isNotEmpty() ||
+                                cs.userExperiences.isNotEmpty() ||
+                                cs.featuredCitations.isNotEmpty()
+                            ) {
                                 HorizontalDivider()
                                 Text("评论区核心发现（区分评论者观点与事实）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 if (cs.mainstreamViews.isNotEmpty()) {

@@ -41,9 +41,9 @@ class WbiSigner(
         val wRid = md5(query + mixinKey)
         val builder = baseUrl.toHttpUrl().newBuilder()
         for (key in sortedKeys) {
-            builder.addQueryParameter(key, filtered[key].orEmpty())
+            builder.addEncodedQueryParameter(encode(key), encode(filtered[key].orEmpty()))
         }
-        builder.addQueryParameter("w_rid", wRid)
+        builder.addEncodedQueryParameter("w_rid", wRid)
         return builder.build()
     }
 

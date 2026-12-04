@@ -57,6 +57,7 @@ import dev.videotranscript.engine.bilibili.BiliQrPollState
 import dev.videotranscript.engine.youtube.PythonYtDlpRuntime
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,6 +68,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 data class ExtractionErrorUi(
     val errorType: SubtitleErrorType,
@@ -141,7 +144,7 @@ sealed interface UiEvent {
     data object OpenTranscriptScreen : UiEvent
     data object OpenSettingsScreen : UiEvent
     data class ShowMessage(val message: String) : UiEvent
-    data class ShowUndoDelete(val message: String) : UiEvent
+    data class ShowUndoDelete(val taskId: String, val message: String) : UiEvent
 }
 
 class MainViewModel(
@@ -164,13 +167,39 @@ class MainViewModel(
 
     private var extractionJob: Job? = null
     private var analysisJob: Job? = null
+    private var commentsJob: Job? = null
+    private var qaJob: Job? = null
     private var qrLoginJob: Job? = null
     private var searchJob: Job? = null
     private var lastHandledShareEventId: Long = -1L
-    private var pendingOpenRouterVerifier: String? = null
-    private var pendingUndoSnapshot: DeletedRecordSnapshot? = null
-    private val activeProtectedTaskIds = mutableSetOf<String>()
+    private val undoMutex = Mutex()
+    private val pendingUndoSnapshots = LinkedHashMap<String, DeletedRecordSnapshot>()
+    private val protectionLock = Any()
+    private val activeProtectionCounts = HashMap<String, Int>()
     private val exportJson = Json { ignoreUnknownKeys = true; encodeDefaults = true; prettyPrint = true }
+
+    private fun acquireProtectedTasks(taskIds: Collection<String>) {
+        synchronized(protectionLock) {
+            for (id in taskIds) {
+                if (id.isNotBlank()) {
+                    activeProtectionCounts[id] = (activeProtectionCounts[id] ?: 0) + 1
+                }
+            }
+        }
+    }
+
+    private fun releaseProtectedTasks(taskIds: Collection<String>) {
+        synchronized(protectionLock) {
+            for (id in taskIds) {
+                val next = (activeProtectionCounts[id] ?: 0) - 1
+                if (next <= 0) activeProtectionCounts.remove(id) else activeProtectionCounts[id] = next
+            }
+        }
+    }
+
+    private fun snapshotProtectedTaskIds(): Set<String> = synchronized(protectionLock) {
+        activeProtectionCounts.keys.toSet()
+    }
 
     init {
         viewModelScope.launch {
@@ -217,7 +246,7 @@ class MainViewModel(
             // Startup check for age-based or count-based auto-cleanup (only runs when user explicitly enabled it)
             val policy = container.settingsRepository.currentSettings().autoCleanupPolicy
             if (policy.enabled) {
-                container.historyRepository.runAutoCleanup(policy, activeProtectedTaskIds.toSet())
+                container.historyRepository.runAutoCleanup(policy, snapshotProtectedTaskIds())
                 refreshStorageStats()
             }
         }
@@ -259,11 +288,9 @@ class MainViewModel(
         lastHandledShareEventId = event.eventId
         _uiState.update { it.copy(inputUrl = event.rawText, error = null) }
         _events.tryEmit(UiEvent.OpenHomeScreen)
-        val shouldAutoForward = event.isFromShareAction &&
-            _uiState.value.settings.workMode == WorkMode.AUTO_FORWARD
         startExtraction(
             rawInput = event.rawText,
-            autoForwardAfterExtract = shouldAutoForward,
+            isFromShareAction = event.isFromShareAction,
         )
     }
 
@@ -271,6 +298,7 @@ class MainViewModel(
         rawInput: String = _uiState.value.inputUrl,
         specificLanguageCode: String? = null,
         autoForwardAfterExtract: Boolean = false,
+        isFromShareAction: Boolean = false,
     ) {
         val trimmed = rawInput.trim()
         if (trimmed.isBlank()) {
@@ -291,8 +319,13 @@ class MainViewModel(
 
         extractionJob?.cancel()
         analysisJob?.cancel()
-        extractionJob = viewModelScope.launch {
+        commentsJob?.cancel()
+        qaJob?.cancel()
+        lateinit var thisJob: Job
+        thisJob = viewModelScope.launch {
             val settings = container.settingsRepository.currentSettings()
+            val shouldAutoForward = autoForwardAfterExtract ||
+                (isFromShareAction && settings.workMode == WorkMode.AUTO_FORWARD)
             val purpose = _uiState.value.viewingPurposeInput.trim()
             _uiState.update {
                 it.copy(
@@ -380,7 +413,7 @@ class MainViewModel(
                 // Trigger count-based LRU auto-cleanup strictly AFTER new record is saved
                 val policy = settings.autoCleanupPolicy
                 if (saveToHistoryAllowed(settings) && policy.enabled) {
-                    val protectedNow = activeProtectedTaskIds.toMutableSet().apply {
+                    val protectedNow = snapshotProtectedTaskIds().toMutableSet().apply {
                         ctx.transcript?.taskId?.let(::add)
                     }
                     val cleaned = container.historyRepository.runAutoCleanup(policy, protectedNow)
@@ -389,7 +422,7 @@ class MainViewModel(
                     }
                 }
 
-                if (autoForwardAfterExtract) {
+                if (shouldAutoForward) {
                     val tr = ctx.transcript
                     val forwardOutcome = if (ctx.hasComments) {
                         container.aiForwarder.forwardV2Bundle(
@@ -425,42 +458,49 @@ class MainViewModel(
                     }
                 }
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isExtracting = false, extractionStage = "") }
+                if (extractionJob === thisJob) {
+                    _uiState.update { it.copy(isExtracting = false, extractionStage = "") }
+                }
             } catch (e: SubtitleExtractionException) {
-                val extractedUrl = extractUrlHint(trimmed)
-                _uiState.update {
-                    it.copy(
-                        isExtracting = false,
-                        extractionStage = "",
-                        error = ExtractionErrorUi(
-                            errorType = e.errorType,
-                            message = e.userMessage,
-                            diagnostic = e.diagnostic,
-                            failedVideoUrl = e.diagnostic.sanitizedUrl.takeIf { u -> u.startsWith("http") } ?: extractedUrl,
-                            platform = e.diagnostic.platform ?: guessPlatform(trimmed),
-                        ),
-                    )
+                if (extractionJob === thisJob) {
+                    val extractedUrl = extractUrlHint(trimmed)
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            extractionStage = "",
+                            error = ExtractionErrorUi(
+                                errorType = e.errorType,
+                                message = e.userMessage,
+                                diagnostic = e.diagnostic,
+                                failedVideoUrl = e.diagnostic.sanitizedUrl.takeIf { u -> u.startsWith("http") } ?: extractedUrl,
+                                platform = e.diagnostic.platform ?: guessPlatform(trimmed),
+                            ),
+                        )
+                    }
                 }
             } catch (e: Exception) {
-                val diag = DiagnosticInfo(
-                    errorType = SubtitleErrorType.ENGINE_FAILURE,
-                    detail = "${e.javaClass.simpleName}: ${e.message}",
-                )
-                _uiState.update {
-                    it.copy(
-                        isExtracting = false,
-                        extractionStage = "",
-                        error = ExtractionErrorUi(
-                            errorType = SubtitleErrorType.ENGINE_FAILURE,
-                            message = e.message ?: "提取发生未知异常",
-                            diagnostic = diag,
-                            failedVideoUrl = extractUrlHint(trimmed),
-                            platform = guessPlatform(trimmed),
-                        ),
+                if (extractionJob === thisJob) {
+                    val diag = DiagnosticInfo(
+                        errorType = SubtitleErrorType.ENGINE_FAILURE,
+                        detail = "${e.javaClass.simpleName}: ${e.message}",
                     )
+                    _uiState.update {
+                        it.copy(
+                            isExtracting = false,
+                            extractionStage = "",
+                            error = ExtractionErrorUi(
+                                errorType = SubtitleErrorType.ENGINE_FAILURE,
+                                message = e.message ?: "提取发生未知异常",
+                                diagnostic = diag,
+                                failedVideoUrl = extractUrlHint(trimmed),
+                                platform = guessPlatform(trimmed),
+                            ),
+                        )
+                    }
                 }
             }
         }
+        extractionJob = thisJob
     }
 
     fun fetchCommentsForCurrentVideo(
@@ -468,27 +508,44 @@ class MainViewModel(
         forceRefresh: Boolean = true,
     ) {
         val ctx = _uiState.value.currentVideoContext ?: return
-        viewModelScope.launch {
+        val targetVideoKey = ctx.videoKey
+        commentsJob?.cancel()
+        lateinit var thisJob: Job
+        thisJob = viewModelScope.launch {
             _uiState.update { it.copy(isFetchingComments = true) }
-            val link = ResolvedVideoLink(
-                platform = ctx.platform,
-                canonicalUrl = ctx.canonicalUrl,
-                videoId = ctx.videoId,
-                pageNumber = ctx.pageNumber,
-            )
-            val comments = container.coordinator.fetchCommentsForVideo(
-                link = link,
-                samplingMode = samplingMode,
-                forceRefresh = forceRefresh,
-            )
-            _uiState.update { state ->
-                state.copy(
-                    isFetchingComments = false,
-                    currentVideoContext = state.currentVideoContext?.copy(comments = comments),
+            try {
+                val link = ResolvedVideoLink(
+                    platform = ctx.platform,
+                    canonicalUrl = ctx.canonicalUrl,
+                    videoId = ctx.videoId,
+                    pageNumber = ctx.pageNumber,
                 )
+                val comments = container.coordinator.fetchCommentsForVideo(
+                    link = link,
+                    samplingMode = samplingMode,
+                    forceRefresh = forceRefresh,
+                )
+                _uiState.update { state ->
+                    val sameVideo = state.currentVideoContext?.videoKey == targetVideoKey
+                    state.copy(
+                        isFetchingComments = if (commentsJob === thisJob) false else state.isFetchingComments,
+                        currentVideoContext = if (sameVideo) {
+                            state.currentVideoContext?.copy(comments = comments)
+                        } else {
+                            state.currentVideoContext
+                        },
+                    )
+                }
+                _events.tryEmit(UiEvent.ShowMessage(comments.statusNote.ifBlank { "评论更新完成" }))
+            } catch (ce: CancellationException) {
+                if (commentsJob === thisJob) _uiState.update { it.copy(isFetchingComments = false) }
+                throw ce
+            } catch (e: Exception) {
+                if (commentsJob === thisJob) _uiState.update { it.copy(isFetchingComments = false) }
+                _events.tryEmit(UiEvent.ShowMessage("评论采集失败：${e.message ?: "未知异常"}"))
             }
-            _events.tryEmit(UiEvent.ShowMessage(comments.statusNote.ifBlank { "评论更新完成" }))
         }
+        commentsJob = thisJob
     }
 
     fun runVideoAnalysis(
@@ -498,9 +555,11 @@ class MainViewModel(
         val baseCtx = _uiState.value.currentVideoContext ?: return
         val purpose = _uiState.value.viewingPurposeInput.trim()
         val ctx = baseCtx.copy(viewingPurpose = purpose)
+        val targetVideoKey = ctx.videoKey
 
         analysisJob?.cancel()
-        analysisJob = viewModelScope.launch {
+        lateinit var thisJob: Job
+        thisJob = viewModelScope.launch {
             val settings = container.settingsRepository.currentSettings()
             if (!settings.aiAnalysisEnabled) {
                 _uiState.update { it.copy(analysisError = "AI 分析功能已在设置中关闭") }
@@ -515,8 +574,9 @@ class MainViewModel(
             )
             if (!forceRefresh) {
                 container.analysisRepository.findReportByCacheKey(cacheKey)?.let { cached ->
-                    _uiState.update {
-                        it.copy(
+                    _uiState.update { state ->
+                        if (state.currentVideoContext?.videoKey != targetVideoKey) return@update state
+                        state.copy(
                             currentVideoContext = ctx,
                             currentAnalysis = cached,
                             isAnalyzing = false,
@@ -558,49 +618,59 @@ class MainViewModel(
                 )
             }
             val analyzingTaskId = ctx.transcript?.taskId
-            if (analyzingTaskId != null) activeProtectedTaskIds.add(analyzingTaskId)
+            if (analyzingTaskId != null) acquireProtectedTasks(listOf(analyzingTaskId))
             try {
                 val report = container.videoAnalyzer.analyze(
                     context = ctx,
                     config = config,
                     mode = mode,
                     customPromptTemplate = settings.customPrompt,
-                    onStageChanged = { stage -> _uiState.update { it.copy(analysisStage = stage) } },
+                    onStageChanged = { stage ->
+                        if (analysisJob === thisJob) _uiState.update { it.copy(analysisStage = stage) }
+                    },
                 )
                 container.analysisRepository.saveReport(report)
                 container.historyRepository.syncAnalysisBadge(ctx.videoKey, true)
                 ctx.transcript?.taskId?.let { container.historyRepository.markUsed(it) }
                 container.settingsRepository.recordLlmCall(report.promptTokens, report.completionTokens)
-                _uiState.update {
-                    it.copy(
-                        isAnalyzing = false,
-                        analysisStage = "",
-                        currentAnalysis = report,
-                        analysisError = null,
+                _uiState.update { state ->
+                    val sameVideo = state.currentVideoContext?.videoKey == targetVideoKey
+                    state.copy(
+                        isAnalyzing = if (analysisJob === thisJob) false else state.isAnalyzing,
+                        analysisStage = if (analysisJob === thisJob) "" else state.analysisStage,
+                        currentAnalysis = if (sameVideo) report else state.currentAnalysis,
+                        analysisError = if (sameVideo) null else state.analysisError,
                     )
                 }
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isAnalyzing = false, analysisStage = "") }
+                if (analysisJob === thisJob) {
+                    _uiState.update { it.copy(isAnalyzing = false, analysisStage = "") }
+                }
             } catch (e: LlmException) {
-                _uiState.update {
-                    it.copy(
-                        isAnalyzing = false,
-                        analysisStage = "",
-                        analysisError = e.message,
-                    )
+                if (analysisJob === thisJob) {
+                    _uiState.update {
+                        it.copy(
+                            isAnalyzing = false,
+                            analysisStage = "",
+                            analysisError = e.message,
+                        )
+                    }
                 }
             } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        isAnalyzing = false,
-                        analysisStage = "",
-                        analysisError = "AI 分析失败：${e.message ?: "未知异常"}",
-                    )
+                if (analysisJob === thisJob) {
+                    _uiState.update {
+                        it.copy(
+                            isAnalyzing = false,
+                            analysisStage = "",
+                            analysisError = "AI 分析失败：${e.message ?: "未知异常"}",
+                        )
+                    }
                 }
             } finally {
-                if (analyzingTaskId != null) activeProtectedTaskIds.remove(analyzingTaskId)
+                if (analyzingTaskId != null) releaseProtectedTasks(listOf(analyzingTaskId))
             }
         }
+        analysisJob = thisJob
     }
 
     fun cancelAnalysis() {
@@ -613,8 +683,11 @@ class MainViewModel(
         val ctx = _uiState.value.currentVideoContext ?: return
         val trimmed = question.trim()
         if (trimmed.isBlank()) return
+        val targetVideoKey = ctx.videoKey
 
-        viewModelScope.launch {
+        qaJob?.cancel()
+        lateinit var thisJob: Job
+        thisJob = viewModelScope.launch {
             val settings = container.settingsRepository.currentSettings()
             val usage = container.settingsRepository.currentUsageStats()
             if (usage.todayRequests >= settings.llmDailyRequestLimit) {
@@ -633,17 +706,24 @@ class MainViewModel(
             _uiState.update { it.copy(isAnsweringQa = true, analysisError = null) }
             try {
                 val turn = container.videoAnalyzer.answerQuestion(ctx, trimmed, config)
-                container.settingsRepository.recordLlmCall(0, 0)
+                container.settingsRepository.recordLlmCall(turn.promptTokens, turn.completionTokens)
                 _uiState.update { state ->
+                    val sameVideo = state.currentVideoContext?.videoKey == targetVideoKey
                     state.copy(
-                        isAnsweringQa = false,
-                        qaTurns = listOf(turn) + state.qaTurns,
+                        isAnsweringQa = if (qaJob === thisJob) false else state.isAnsweringQa,
+                        qaTurns = if (sameVideo) listOf(turn) + state.qaTurns else state.qaTurns,
                     )
                 }
+            } catch (ce: CancellationException) {
+                if (qaJob === thisJob) _uiState.update { it.copy(isAnsweringQa = false) }
+                throw ce
             } catch (e: Exception) {
-                _uiState.update { it.copy(isAnsweringQa = false, analysisError = e.message) }
+                if (qaJob === thisJob) {
+                    _uiState.update { it.copy(isAnsweringQa = false, analysisError = e.message) }
+                }
             }
         }
+        qaJob = thisJob
     }
 
     fun jumpToTimestamp(url: String, fallbackLabel: String) {
@@ -706,29 +786,31 @@ class MainViewModel(
         _events.tryEmit(UiEvent.ShowMessage("已复制 ${list.size} 条${if (rawMode) "原始" else "精选"}评论"))
     }
 
-    // Official OpenRouter OAuth PKCE
+    // Official OpenRouter OAuth PKCE (verifier persisted encrypted in Keystore to survive task switch / process death)
     fun launchOpenRouterOAuth(context: Context) {
         val session = OpenRouterOAuthHelper.createPkceSession()
-        pendingOpenRouterVerifier = session.codeVerifier
-        runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session.authUrl)).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        viewModelScope.launch {
+            container.credentialStore.savePendingOpenRouterVerifier(session.codeVerifier)
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(session.authUrl)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                _events.tryEmit(UiEvent.ShowMessage("正在浏览器打开 OpenRouter 官方 OAuth 授权…"))
+            }.onFailure {
+                _events.tryEmit(UiEvent.ShowMessage("无法打开浏览器：${it.message}"))
             }
-            context.startActivity(intent)
-            _events.tryEmit(UiEvent.ShowMessage("正在浏览器打开 OpenRouter 官方 OAuth 授权…"))
-        }.onFailure {
-            _events.tryEmit(UiEvent.ShowMessage("无法打开浏览器：${it.message}"))
         }
     }
 
     fun handleOpenRouterOAuthCallback(code: String) {
-        val verifier = pendingOpenRouterVerifier
-        if (code.isBlank() || verifier.isNullOrBlank()) {
-            _events.tryEmit(UiEvent.ShowMessage("OpenRouter OAuth 会话已失效，请重新发起授权"))
-            return
-        }
-        pendingOpenRouterVerifier = null
         viewModelScope.launch {
+            val verifier = container.credentialStore.consumePendingOpenRouterVerifier()
+            if (code.isBlank() || verifier.isNullOrBlank()) {
+                _uiState.update { it.copy(llmTestMessage = "OpenRouter OAuth 会话已失效，请重新发起授权") }
+                _events.tryEmit(UiEvent.ShowMessage("OpenRouter OAuth 会话已失效，请重新发起授权"))
+                return@launch
+            }
             try {
                 val key = OpenRouterOAuthHelper.exchangeCodeForApiKey(code, verifier)
                 container.credentialStore.saveLlmApiKey(LlmProviderPreset.OPENROUTER.id, key)
@@ -886,7 +968,8 @@ class MainViewModel(
     fun retryMissingLanguage(languageFamily: String) {
         val current = _uiState.value.currentTranscript ?: return
         extractionJob?.cancel()
-        extractionJob = viewModelScope.launch {
+        lateinit var thisJob: Job
+        thisJob = viewModelScope.launch {
             val settings = container.settingsRepository.currentSettings()
             _uiState.update {
                 it.copy(isExtracting = true, extractionStage = "正在单独重试缺失语言（$languageFamily）…", error = null)
@@ -896,24 +979,27 @@ class MainViewModel(
                     existing = current,
                     languageFamily = languageFamily,
                     saveToHistory = settings.saveHistory,
-                    onStageChanged = { stage -> _uiState.update { it.copy(extractionStage = stage) } },
+                    onStageChanged = { stage ->
+                        if (extractionJob === thisJob) _uiState.update { it.copy(extractionStage = stage) }
+                    },
                 )
                 _uiState.update { state ->
                     state.copy(
-                        isExtracting = false,
-                        extractionStage = "",
+                        isExtracting = if (extractionJob === thisJob) false else state.isExtracting,
+                        extractionStage = if (extractionJob === thisJob) "" else state.extractionStage,
                         currentTranscript = merged,
                         currentVideoContext = state.currentVideoContext?.copy(transcript = merged),
                     )
                 }
                 _events.tryEmit(UiEvent.ShowMessage("已成功补全 $languageFamily 字幕并永久保存"))
             } catch (_: CancellationException) {
-                _uiState.update { it.copy(isExtracting = false, extractionStage = "") }
+                if (extractionJob === thisJob) _uiState.update { it.copy(isExtracting = false, extractionStage = "") }
             } catch (e: Exception) {
-                _uiState.update { it.copy(isExtracting = false, extractionStage = "") }
+                if (extractionJob === thisJob) _uiState.update { it.copy(isExtracting = false, extractionStage = "") }
                 _events.tryEmit(UiEvent.ShowMessage("重试 $languageFamily 失败，已保留原成功字幕：${e.message}"))
             }
         }
+        extractionJob = thisJob
     }
 
     fun cancelExtraction() {
@@ -924,6 +1010,12 @@ class MainViewModel(
     }
 
     fun openHistoryItem(taskId: String) {
+        analysisJob?.cancel()
+        analysisJob = null
+        commentsJob?.cancel()
+        commentsJob = null
+        qaJob?.cancel()
+        qaJob = null
         viewModelScope.launch {
             val loaded = container.historyRepository.loadByTaskId(taskId, markAsUsed = true)
             if (loaded != null) {
@@ -950,6 +1042,10 @@ class MainViewModel(
                         currentVideoContext = ctx,
                         currentAnalysis = cachedReport,
                         qaTurns = emptyList(),
+                        isAnalyzing = false,
+                        analysisStage = "",
+                        isFetchingComments = false,
+                        isAnsweringQa = false,
                         error = null,
                         analysisError = null,
                     )
@@ -967,34 +1063,61 @@ class MainViewModel(
 
     fun swipeDeleteHistoryItem(taskId: String) {
         viewModelScope.launch {
-            val previousPending = pendingUndoSnapshot
-            val snap = container.historyRepository.deleteWithUndoSnapshot(taskId) ?: return@launch
-            pendingUndoSnapshot = snap
-            if (previousPending != null && previousPending.entity.taskId != snap.entity.taskId) {
-                container.historyRepository.purgeSnapshotArtifacts(previousPending)
+            val snap = undoMutex.withLock {
+                val deletedSnap = container.historyRepository.deleteWithUndoSnapshot(taskId) ?: return@launch
+                pendingUndoSnapshots[deletedSnap.entity.taskId] = deletedSnap
+                deletedSnap
             }
             if (_uiState.value.currentTranscript?.taskId == taskId) {
-                _uiState.update { it.copy(currentTranscript = null, currentVideoContext = null, currentAnalysis = null) }
+                analysisJob?.cancel()
+                commentsJob?.cancel()
+                qaJob?.cancel()
+                _uiState.update {
+                    it.copy(
+                        currentTranscript = null,
+                        currentVideoContext = null,
+                        currentAnalysis = null,
+                        qaTurns = emptyList(),
+                        isAnalyzing = false,
+                        analysisStage = "",
+                        isFetchingComments = false,
+                        isAnsweringQa = false,
+                    )
+                }
             }
-            _events.tryEmit(UiEvent.ShowUndoDelete("已删除「${snap.entity.title.take(18)}」"))
+            _events.tryEmit(UiEvent.ShowUndoDelete(snap.entity.taskId, "已删除「${snap.entity.title.take(18)}」"))
         }
     }
 
-    fun undoLastDelete() {
-        val snap = pendingUndoSnapshot ?: return
-        pendingUndoSnapshot = null
+    fun undoLastDelete(taskId: String? = null) {
         viewModelScope.launch {
+            val snap = undoMutex.withLock {
+                if (taskId != null) {
+                    pendingUndoSnapshots.remove(taskId)
+                } else {
+                    val lastKey = pendingUndoSnapshots.keys.lastOrNull()
+                    if (lastKey != null) pendingUndoSnapshots.remove(lastKey) else null
+                }
+            } ?: return@launch
             container.historyRepository.restoreSnapshot(snap)
             _events.tryEmit(UiEvent.ShowMessage("已撤销删除：${snap.entity.title.take(20)}"))
         }
     }
 
     /** Called when the Undo Snackbar expires/dismisses without Undo being clicked. */
-    fun commitPendingDeleteIfNotUndone() {
-        val snap = pendingUndoSnapshot ?: return
-        pendingUndoSnapshot = null
+    fun commitPendingDeleteIfNotUndone(taskId: String? = null) {
         viewModelScope.launch {
-            container.historyRepository.purgeSnapshotArtifacts(snap)
+            val toPurge = undoMutex.withLock {
+                if (taskId != null) {
+                    listOfNotNull(pendingUndoSnapshots.remove(taskId))
+                } else {
+                    val all = pendingUndoSnapshots.values.toList()
+                    pendingUndoSnapshots.clear()
+                    all
+                }
+            }
+            if (toPurge.isEmpty()) return@launch
+            toPurge.forEach { container.historyRepository.purgeSnapshotArtifacts(it) }
             refreshStorageStats()
         }
     }
@@ -1058,13 +1181,21 @@ class MainViewModel(
 
     fun batchDeleteRecords(taskIds: Set<String>) = viewModelScope.launch {
         val deleted = container.historyRepository.deleteBatchByTaskIds(taskIds)
+        val clearCurrent = _uiState.value.currentTranscript?.taskId in taskIds
+        if (clearCurrent) {
+            analysisJob?.cancel()
+            commentsJob?.cancel()
+            qaJob?.cancel()
+        }
         _uiState.update { state ->
-            val clearCurrent = state.currentTranscript?.taskId in taskIds
             state.copy(
                 selectedTaskIds = state.selectedTaskIds - taskIds,
                 currentTranscript = if (clearCurrent) null else state.currentTranscript,
                 currentVideoContext = if (clearCurrent) null else state.currentVideoContext,
                 currentAnalysis = if (clearCurrent) null else state.currentAnalysis,
+                qaTurns = if (clearCurrent) emptyList() else state.qaTurns,
+                isAnalyzing = if (clearCurrent) false else state.isAnalyzing,
+                analysisStage = if (clearCurrent) "" else state.analysisStage,
             )
         }
         _events.tryEmit(UiEvent.ShowMessage("已精确删除 $deleted 条字幕记录"))
@@ -1085,6 +1216,17 @@ class MainViewModel(
     fun createCollection(name: String) = viewModelScope.launch {
         val created = container.historyRepository.createCollection(name)
         if (created != null) {
+            _events.tryEmit(UiEvent.ShowMessage("已创建分组「${created.name}」"))
+        }
+    }
+
+    fun createCollectionAndAssign(taskIds: Set<String>, name: String) = viewModelScope.launch {
+        val created = container.historyRepository.createCollection(name) ?: return@launch
+        if (taskIds.isNotEmpty()) {
+            container.historyRepository.addTasksToCollection(taskIds, created.id)
+            _uiState.update { it.copy(selectedTaskIds = emptySet()) }
+            _events.tryEmit(UiEvent.ShowMessage("已新建分组「${created.name}」并移入 ${taskIds.size} 条记录"))
+        } else {
             _events.tryEmit(UiEvent.ShowMessage("已创建分组「${created.name}」"))
         }
     }
@@ -1111,7 +1253,7 @@ class MainViewModel(
     fun composeMultiVideoMaterial(taskIds: List<String>, options: MultiVideoMergeOptions) {
         viewModelScope.launch {
             _uiState.update { it.copy(isComposingMultiVideo = true) }
-            activeProtectedTaskIds.addAll(taskIds)
+            acquireProtectedTasks(taskIds)
             try {
                 val items = taskIds.distinct().mapIndexedNotNull { idx, tid ->
                     val tr = container.historyRepository.loadByTaskId(tid, markAsUsed = true) ?: return@mapIndexedNotNull null
@@ -1138,9 +1280,13 @@ class MainViewModel(
                     )
                 }
                 val bundle = MultiVideoComposer.compose(items, options)
-                _uiState.update { it.copy(isComposingMultiVideo = false, multiVideoBundlePreview = bundle) }
+                _uiState.update { it.copy(multiVideoBundlePreview = bundle) }
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                _events.tryEmit(UiEvent.ShowMessage("组合多视频材料失败：${e.message ?: "未知异常"}"))
             } finally {
-                activeProtectedTaskIds.removeAll(taskIds.toSet())
+                _uiState.update { it.copy(isComposingMultiVideo = false) }
+                releaseProtectedTasks(taskIds)
             }
         }
     }
@@ -1271,7 +1417,7 @@ class MainViewModel(
             _events.tryEmit(UiEvent.ShowMessage("请先开启自动清理开关后再执行"))
             return@launch
         }
-        val outcome = container.historyRepository.runAutoCleanup(policy, activeProtectedTaskIds.toSet())
+        val outcome = container.historyRepository.runAutoCleanup(policy, snapshotProtectedTaskIds())
         refreshStorageStats()
         if (outcome.deletedCount > 0) {
             _events.tryEmit(UiEvent.ShowMessage("已按规则清理 ${outcome.deletedCount} 条普通记录（受保护记录完好保留）"))
@@ -1282,15 +1428,18 @@ class MainViewModel(
 
     private fun refreshStorageStats() = viewModelScope.launch {
         val policy = _uiState.value.settings.autoCleanupPolicy
-        val stats = container.historyRepository.computeStorageStats(policy, activeProtectedTaskIds.toSet())
+        val stats = container.historyRepository.computeStorageStats(policy, snapshotProtectedTaskIds())
         _uiState.update { it.copy(storageStats = stats) }
     }
 
     private fun saveToHistoryAllowed(settings: UserSettings): Boolean = settings.saveHistory
 
     fun clearAllHistory() {
-        pendingUndoSnapshot = null
+        analysisJob?.cancel()
+        commentsJob?.cancel()
+        qaJob?.cancel()
         viewModelScope.launch {
+            undoMutex.withLock { pendingUndoSnapshots.clear() }
             container.historyRepository.clearAll()
             container.analysisRepository.clearAll()
             _uiState.update {

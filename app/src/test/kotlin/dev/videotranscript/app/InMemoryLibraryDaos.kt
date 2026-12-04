@@ -121,9 +121,17 @@ open class FakeTranscriptHistoryDao(
         emitAll()
     }
 
-    override suspend fun clearAll() {
+    override suspend fun clearHistoryRows() {
         backing.clear()
+        emitAll()
+    }
+
+    override suspend fun clearAllCollectionRefs() {
         colRefs.clear()
+        emitAll()
+    }
+
+    override suspend fun clearAllTagRefs() {
         tagRefs.clear()
         emitAll()
     }

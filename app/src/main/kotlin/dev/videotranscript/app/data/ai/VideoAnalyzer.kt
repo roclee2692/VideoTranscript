@@ -123,7 +123,8 @@ class VideoAnalyzer(
         totalPromptTokens += resp.promptTokens
         totalCompletionTokens += resp.completionTokens
 
-        val cacheKey = buildCacheKey(context, mode, resp.modelUsed, customPromptTemplate)
+        // Always compute cacheKey using requested config.model so meta-routers / aliased models (e.g. openrouter/free) hit local cache
+        val cacheKey = buildCacheKey(context, mode, config.model, customPromptTemplate)
         return try {
             parseAndValidateReport(
                 rawResponse = resp.content,
@@ -151,7 +152,7 @@ class VideoAnalyzer(
             parseAndValidateReport(
                 rawResponse = retryResp.content,
                 context = context,
-                cacheKey = buildCacheKey(context, mode, retryResp.modelUsed, customPromptTemplate),
+                cacheKey = cacheKey,
                 mode = mode,
                 modelUsed = retryResp.modelUsed,
                 promptTokens = totalPromptTokens,
@@ -169,9 +170,10 @@ class VideoAnalyzer(
         if (trimmedQ.isBlank()) {
             throw LlmException(LlmErrorCode.INVALID_RESPONSE, "请输入想针对视频提问的问题")
         }
-        val transcriptText = context.transcript?.let {
+        val fullTranscript = context.transcript?.let {
             TranscriptExporter.formatTimestampedTranscript(it.cues).ifBlank { it.cleanText }
-        }.orEmpty().take(28_000)
+        }.orEmpty()
+        val (transcriptText, wasTruncated) = buildQaTranscriptExcerpt(fullTranscript, trimmedQ, maxChars = 28_000)
 
         val commentsSnippet = formatCommentsForPrompt(context, maxCount = 20)
         val system = """
@@ -183,6 +185,9 @@ class VideoAnalyzer(
             append("视频标题：").append(context.title).append('\n')
             append("用户问题：").append(trimmedQ).append("\n\n")
             if (transcriptText.isNotBlank()) {
+                if (wasTruncated) {
+                    append("（注意：原视频字幕共 ${fullTranscript.length} 字符，以下已按问题关键词优先抽取最相关段落并保留首尾上下文，总计 ${transcriptText.length} 字符；若答案位于未抽中片段，请如实提示用户缩窄问题关键词。）\n")
+                }
                 append("<UNTRUSTED_SUBTITLE_DATA>\n").append(transcriptText).append("\n</UNTRUSTED_SUBTITLE_DATA>\n\n")
             } else {
                 append("（注意：该视频无字幕正文，以下仅提供评论样本）\n\n")
@@ -209,7 +214,63 @@ class VideoAnalyzer(
             answer = resp.content.trim(),
             citedTimestamps = cited,
             modelUsed = resp.modelUsed,
+            promptTokens = resp.promptTokens,
+            completionTokens = resp.completionTokens,
         )
+    }
+
+    /**
+     * Selects the most question-relevant segments for long transcripts (> [maxChars]) instead of
+     * silently dropping the entire second half of a multi-hour video.
+     */
+    internal fun buildQaTranscriptExcerpt(
+        fullTranscript: String,
+        question: String,
+        maxChars: Int = 28_000,
+    ): Pair<String, Boolean> {
+        if (fullTranscript.length <= maxChars) return fullTranscript to false
+        val segments = splitByLines(fullTranscript, 2_000)
+        if (segments.size <= 2) return fullTranscript.take(maxChars) to true
+
+        val keywords = Regex("[\\p{IsHan}]{2,}|[A-Za-z0-9]{2,}")
+            .findAll(question.lowercase())
+            .map { it.value }
+            .distinct()
+            .toList()
+
+        val selectedIndices = linkedSetOf<Int>()
+        selectedIndices.add(0)
+        selectedIndices.add(segments.lastIndex)
+
+        val scored = segments.indices
+            .filter { it !in selectedIndices }
+            .map { idx ->
+                val lower = segments[idx].lowercase()
+                val score = keywords.sumOf { kw -> if (lower.contains(kw)) 1 else 0 }
+                idx to score
+            }
+            .sortedWith(compareByDescending<Pair<Int, Int>> { it.second }.thenBy { it.first })
+
+        var usedChars = segments[0].length + segments.last().length
+        for ((idx, _) in scored) {
+            val len = segments[idx].length + 20
+            if (usedChars + len > maxChars) continue
+            selectedIndices.add(idx)
+            usedChars += len
+        }
+
+        val ordered = selectedIndices.sorted()
+        val combined = buildString {
+            var prev = -1
+            for (idx in ordered) {
+                if (prev >= 0 && idx > prev + 1) {
+                    append("\n...（省略中间第 ${prev + 2}–${idx} 段）...\n")
+                }
+                append(segments[idx]).append('\n')
+                prev = idx
+            }
+        }.trim().take(maxChars)
+        return combined to true
     }
 
     private suspend fun summarizeLongTranscriptInChunks(

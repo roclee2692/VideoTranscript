@@ -261,7 +261,8 @@ object YouTubeTrackSelector {
         if (lowerCode.endsWith("-orig")) return true
         // YouTube marks auto-translated caption URLs with `tlang=...`
         if (url.contains("tlang=", ignoreCase = true)) return false
-        if (origFamily != null && family == origFamily) return true
+        if (origFamily == null) return true
+        if (family == origFamily) return true
         return false
     }
 

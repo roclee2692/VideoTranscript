@@ -141,20 +141,22 @@ class EngineManager(
             )
         }
 
-        val stagedFile = File.createTempFile("ytdlp_stage_", ".bin", cacheDirProvider().apply { mkdirs() })
+        var stagedFile: File? = null
         try {
-            downloadToFile(binaryAsset.downloadUrl, stagedFile)
+            val file = File.createTempFile("ytdlp_stage_", ".bin", cacheDirProvider().apply { mkdirs() })
+            stagedFile = file
+            downloadToFile(binaryAsset.downloadUrl, file)
 
-            if (!YtDlpReleaseVerifier.isPlausibleYtDlpZipapp(stagedFile)) {
+            if (!YtDlpReleaseVerifier.isPlausibleYtDlpZipapp(file)) {
                 return@withContext fail(
                     reason = "下载的引擎文件结构异常，已保留旧版本",
                     preservedVersion = currentVersion,
                     url = binaryAsset.downloadUrl,
-                    detail = "Downloaded file failed zipapp magic/size check (size=${stagedFile.length()})",
+                    detail = "Downloaded file failed zipapp magic/size check (size=${file.length()})",
                 )
             }
 
-            val actualSha256 = YtDlpReleaseVerifier.computeSha256(stagedFile)
+            val actualSha256 = YtDlpReleaseVerifier.computeSha256(file)
             if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
                 return@withContext fail(
                     reason = "文件 SHA-256 完整性校验不匹配，已拒绝安装并保留旧版本",
@@ -164,7 +166,7 @@ class EngineManager(
                 )
             }
 
-            val verifiedVersion = runtime.atomicReplaceYtDlp(stagedFile, remoteVersion)
+            val verifiedVersion = runtime.atomicReplaceYtDlp(file, remoteVersion)
             EngineUpdateResult.Updated(
                 fromVersion = currentVersion,
                 toVersion = verifiedVersion,
@@ -178,7 +180,7 @@ class EngineManager(
                 detail = "${e.javaClass.simpleName}: ${e.message}",
             )
         } finally {
-            stagedFile.delete()
+            stagedFile?.delete()
         }
     }
 

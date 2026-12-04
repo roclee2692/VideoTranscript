@@ -91,31 +91,49 @@ export function parseRawSubtitle(raw: string): TranscriptSegment[] {
 
   // 2. YouTube XML timedtext (<text start="..." dur="..."> or srv3 <p t="..." d="...">)
   if (trimmed.startsWith("<")) {
+    // Reject HTML error documents (e.g. HTTP 403/429 error pages) so they never become fake transcripts
+    if (/^<!doctype\s+html\b|^<html\b/i.test(trimmed)) {
+      return [];
+    }
     const cues: TranscriptSegment[] = [];
-    const textTagRe = /<text\s+[^>]*start="([^"]+)"(?:[^>]*dur="([^"]+)")?[^>]*>([\s\S]*?)<\/text>/gi;
+    const textTagRe = /<text(?=\s)(?![^>]*\/>)([^>]*)>([\s\S]*?)<\/text>/gi;
     let m: RegExpExecArray | null;
     while ((m = textTagRe.exec(trimmed)) !== null) {
-      const startMs = Math.round(parseFloat(m[1]) * 1000);
-      const durMs = Math.round((parseFloat(m[2] ?? "2") || 2) * 1000);
-      const text = decodeHtmlEntities(m[3].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+      const attrs = m[1];
+      const startMatch = attrs.match(/\bstart="([^"]+)"/i);
+      if (!startMatch) continue;
+      const startSec = parseFloat(startMatch[1]);
+      if (!Number.isFinite(startSec)) continue;
+      const durMatch = attrs.match(/\bdur="([^"]+)"/i);
+      const parsedDur = durMatch ? parseFloat(durMatch[1]) : NaN;
+      const durSec = Number.isFinite(parsedDur) && parsedDur > 0 ? parsedDur : 2;
+      const startMs = Math.max(0, Math.round(startSec * 1000));
+      const durMs = Math.round(durSec * 1000);
+      const text = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
       if (text) cues.push({ startMs, endMs: startMs + durMs, text });
     }
     if (cues.length > 0) return cues;
 
-    const pTagRe = /<p\s+[^>]*t="(\d+)"(?:[^>]*d="(\d+)")?[^>]*>([\s\S]*?)<\/p>/gi;
+    const pTagRe = /<p(?=\s)(?![^>]*\/>)([^>]*)>([\s\S]*?)<\/p>/gi;
     while ((m = pTagRe.exec(trimmed)) !== null) {
-      const startMs = Number(m[1]);
-      const durMs = Number(m[2] ?? "2000") || 2000;
-      const text = decodeHtmlEntities(m[3].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+      const attrs = m[1];
+      const tMatch = attrs.match(/\bt="(\d+)"/i);
+      if (!tMatch) continue;
+      const startMs = Number(tMatch[1]);
+      if (!Number.isFinite(startMs)) continue;
+      const dMatch = attrs.match(/\bd="(\d+)"/i);
+      const parsedD = dMatch ? Number(dMatch[1]) : NaN;
+      const durMs = Number.isFinite(parsedD) && parsedD > 0 ? parsedD : 2000;
+      const text = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
       if (text) cues.push({ startMs, endMs: startMs + durMs, text });
     }
     if (cues.length > 0) return cues;
   }
 
   // 3. SRT / VTT
-  const vttTimeRe = /^\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)(?:\s|$)/;
+  const vttTimeRe = /^\s*((?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)(?:\s|$)/;
   if (trimmed.includes("-->")) {
-    const blocks = trimmed.replace(/\r\n/g, "\n").split(/\n\n+/);
+    const blocks = trimmed.replace(/\r\n?/g, "\n").split(/\n[ \t]*\n+/);
     const cues: TranscriptSegment[] = [];
     for (const block of blocks) {
       const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -153,9 +171,16 @@ export function parseRawSubtitle(raw: string): TranscriptSegment[] {
 
   // 4. Plain text fallback (split by paragraphs)
   return trimmed
+    .replace(/\r\n?/g, "\n")
     .split(/\n+/)
     .map((line, i) => ({ startMs: i * 3000, endMs: (i + 1) * 3000, text: line.trim() }))
     .filter((c) => c.text.length > 0);
+}
+
+function isWordBoundary(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return true;
+  if (isCjkChar(a) || isCjkChar(b)) return true;
+  return !/[A-Za-z0-9]/.test(a) || !/[A-Za-z0-9]/.test(b);
 }
 
 export function deduplicateAndCleanCues(rawCues: TranscriptSegment[]): {
@@ -171,16 +196,26 @@ export function deduplicateAndCleanCues(rawCues: TranscriptSegment[]): {
       deduped.push({ ...cue, text });
       continue;
     }
-    if (text.toLowerCase() === prev.text.toLowerCase()) {
+    const textLower = text.toLowerCase();
+    const prevLower = prev.text.toLowerCase();
+    if (textLower === prevLower) {
       prev.endMs = Math.max(prev.endMs, cue.endMs);
       continue;
     }
-    if (text.toLowerCase().startsWith(prev.text.toLowerCase()) && cue.startMs - prev.startMs <= 8000) {
+    if (
+      textLower.startsWith(prevLower) &&
+      isWordBoundary(prev.text[prev.text.length - 1], text[prev.text.length]) &&
+      cue.startMs - prev.startMs <= 8000
+    ) {
       prev.text = text;
       prev.endMs = Math.max(prev.endMs, cue.endMs);
       continue;
     }
-    if (prev.text.toLowerCase().endsWith(text.toLowerCase()) && cue.startMs - prev.startMs <= 8000) {
+    if (
+      prevLower.endsWith(textLower) &&
+      isWordBoundary(prev.text[prev.text.length - text.length - 1], text[0]) &&
+      cue.startMs - prev.startMs <= 8000
+    ) {
       continue;
     }
     deduped.push({ ...cue, text });
@@ -210,13 +245,31 @@ export function deduplicateAndCleanCues(rawCues: TranscriptSegment[]): {
 }
 
 function decodeHtmlEntities(str: string): string {
-  return str
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ");
+  return str.replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos|nbsp);/g, (full, ent: string) => {
+    switch (ent) {
+      case "amp":
+        return "&";
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      case "quot":
+        return '"';
+      case "apos":
+        return "'";
+      case "nbsp":
+        return " ";
+      default: {
+        const codePoint = ent.startsWith("#x") || ent.startsWith("#X")
+          ? parseInt(ent.slice(2), 16)
+          : parseInt(ent.slice(1), 10);
+        if (Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff) {
+          return String.fromCodePoint(codePoint);
+        }
+        return full;
+      }
+    }
+  });
 }
 
 const AD_PATTERNS = [/加微信|加v|加V|免费领|领资料|点击主页|私信领取|vx[:：]/i, /telegram\.me|t\.me\/|whatsapp/i];
@@ -243,30 +296,36 @@ export function curateComments(rawComments: VideoComment[], maxCurated = 40): Vi
 
     const tags: string[] = [];
     let score = Math.log10(Math.max(1, c.likes + 1)) * 12 + Math.min(20, cleanText.length / 10);
+    let hasSignal = false;
 
     if (c.isPinned) {
       tags.push("作者置顶");
       score += 60;
+      hasSignal = true;
     }
     if (c.isAuthor && !c.isPinned) {
       tags.push("作者回复");
       score += 35;
+      hasSignal = true;
     }
     if (FACT_SIGNALS.test(cleanText)) {
       tags.push("事实/纠错/成本");
       score += 24;
+      hasSignal = true;
     }
     if (TIME_SIGNAL.test(cleanText)) {
       tags.push("含时间戳");
       score += 18;
+      hasSignal = true;
     }
+
+    // Filter out tiny low-value comments/replies unless pinned, author, or containing fact/timestamp signals
+    if (cleanText.length < 12 && !hasSignal && c.likes < 20) continue;
+
     if (c.parentId) {
       tags.push("楼中楼补充");
       score += 8;
     }
-
-    // Filter out tiny low-value comments unless pinned, author, or containing fact/timestamp signals
-    if (cleanText.length < 12 && tags.length === 0 && c.likes < 20) continue;
 
     scored.push({
       ...c,

@@ -21,11 +21,20 @@ class SecureCredentialStore(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     suspend fun saveBilibiliCookie(rawCookie: String) = withContext(Dispatchers.IO) {
-        saveSecret(KEY_BILIBILI_COOKIE, rawCookie.trim())
+        val sanitized = rawCookie
+            .replace("\r", "")
+            .replace("\n", "")
+            .filter { ch -> ch == '\t' || (ch.code in 0x20..0x7E) }
+            .trim()
+        saveSecret(KEY_BILIBILI_COOKIE, sanitized)
     }
 
     suspend fun getBilibiliCookie(): String? = withContext(Dispatchers.IO) {
         readSecret(KEY_BILIBILI_COOKIE)
+            ?.replace("\r", "")
+            ?.replace("\n", "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
     }
 
     suspend fun clearBilibiliCookie() = withContext(Dispatchers.IO) {
@@ -76,6 +85,25 @@ class SecureCredentialStore(context: Context) {
     fun hasBilibiliCookie(): Boolean = !prefs.getString(KEY_BILIBILI_COOKIE, null).isNullOrBlank()
 
     fun hasYouTubeCookies(): Boolean = !prefs.getString(KEY_YOUTUBE_COOKIES, null).isNullOrBlank()
+
+    suspend fun savePendingOpenRouterVerifier(verifier: String) = withContext(Dispatchers.IO) {
+        saveSecret(KEY_OR_PKCE_VERIFIER, verifier.trim())
+        prefs.edit().putLong(KEY_OR_PKCE_EXPIRES_MS, System.currentTimeMillis() + PKCE_TTL_MS).apply()
+    }
+
+    suspend fun consumePendingOpenRouterVerifier(): String? = withContext(Dispatchers.IO) {
+        val expiresAt = prefs.getLong(KEY_OR_PKCE_EXPIRES_MS, 0L)
+        val verifier = readSecret(KEY_OR_PKCE_VERIFIER)
+        prefs.edit()
+            .remove(KEY_OR_PKCE_VERIFIER)
+            .remove(KEY_OR_PKCE_EXPIRES_MS)
+            .apply()
+        if (verifier.isNullOrBlank() || (expiresAt > 0L && System.currentTimeMillis() > expiresAt)) {
+            null
+        } else {
+            verifier
+        }
+    }
 
     private fun saveSecret(key: String, plainText: String) {
         if (plainText.isBlank()) {
@@ -139,5 +167,8 @@ class SecureCredentialStore(context: Context) {
         private const val KEY_YOUTUBE_COOKIES = "enc_yt_cookies"
         private const val KEY_LLM_API_PREFIX = "enc_llm_key_"
         private const val KEY_YT_DATA_API_KEY = "enc_yt_data_api_key"
+        private const val KEY_OR_PKCE_VERIFIER = "enc_or_pkce_verifier"
+        private const val KEY_OR_PKCE_EXPIRES_MS = "or_pkce_expires_ms"
+        private const val PKCE_TTL_MS = 15 * 60 * 1000L
     }
 }

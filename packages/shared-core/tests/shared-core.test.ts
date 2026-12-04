@@ -8,9 +8,12 @@ import {
   curateComments,
   deduplicateAndCleanCues,
   deriveRecordStatus,
+  detectVideoFromUrl,
+  isLoopbackBaseUrl,
   isRecordProtected,
   normalizeImportedRecord,
   parseRawSubtitle,
+  resolveChatUrl,
   splitIntoChunks,
 } from "../src/index.ts";
 import type { VideoRecord } from "../src/types.ts";
@@ -135,4 +138,59 @@ test("regression: deriveRecordStatus lifts LRU protection on unfavorite and norm
   };
   assert.equal(unfavorited.recordStatus, "NORMAL");
   assert.equal(isRecordProtected(unfavorited, DEFAULT_CLEANUP_POLICY), false);
+});
+
+test("v3.1.0 hardening invariants: URL detection, HTML/XML/SRT edge cases, reply filtering, LLM URLs & chunking", () => {
+  // 1. Unified URL detector handles Shorts, Live, youtu.be, Bilibili BV/av/list safely
+  assert.equal(detectVideoFromUrl("https://www.youtube.com/shorts/dQw4w9WgXcQ")?.videoId, "dQw4w9WgXcQ");
+  assert.equal(detectVideoFromUrl("https://www.youtube.com/live/jfKfPfyJRdk?feature=share")?.videoId, "jfKfPfyJRdk");
+  assert.equal(detectVideoFromUrl("https://youtu.be/dQw4w9WgXcQ")?.videoId, "dQw4w9WgXcQ");
+  assert.equal(detectVideoFromUrl("https://www.bilibili.com/video/av170001?p=2")?.videoId, "av170001");
+  assert.equal(detectVideoFromUrl("https://www.bilibili.com/video/av170001?p=2")?.pageNumber, 2);
+  assert.equal(detectVideoFromUrl("https://www.bilibili.com/list/watchlater?bvid=BV1GJ411x7h7")?.videoId, "BV1GJ411x7h7");
+  assert.equal(detectVideoFromUrl("not-a-valid-url"), null);
+
+  // 2. HTML error pages must NEVER parse into fake transcript cues
+  assert.deepEqual(parseRawSubtitle("<!DOCTYPE html><html><body>429 Too Many Requests</body></html>"), []);
+  assert.deepEqual(parseRawSubtitle("<html><body>403 Forbidden</body></html>"), []);
+
+  // 3. SRT with whitespace-only separator lines & XML reversed attrs + single-pass entity decoding
+  const srtSpaces = "1\n00:00:01,000 --> 00:00:03,000\nLine one\n   \n2\n00:00:04,000 --> 00:00:06,000\nLine two";
+  assert.equal(parseRawSubtitle(srtSpaces).length, 2);
+  const xmlReversed = `<transcript><text dur="1.5" start="2.0">It&#x27;s &amp;lt;ok&amp;gt; &apos;here&apos;</text></transcript>`;
+  const xmlCues = parseRawSubtitle(xmlReversed);
+  assert.equal(xmlCues.length, 1);
+  assert.equal(xmlCues[0].startMs, 2000);
+  assert.equal(xmlCues[0].endMs, 3500);
+  assert.equal(xmlCues[0].text, "It's &lt;ok&gt; 'here'");
+
+  // 4. Deduplication enforces word boundaries (never drops "how" after "show")
+  const { cues: boundaryCues } = deduplicateAndCleanCues([
+    { startMs: 1000, endMs: 2000, text: "welcome to the show" },
+    { startMs: 2500, endMs: 3500, text: "how" },
+  ]);
+  assert.equal(boundaryCues.length, 2);
+
+  // 5. Short low-value replies with parentId must NOT bypass length filter
+  const curated = curateComments([
+    { commentId: "r1", videoId: "v1", author: "A", text: "哈哈", likes: 1, replyCount: 0, parentId: "root1" },
+    { commentId: "r2", videoId: "v1", author: "B", text: "其实错了", likes: 1, replyCount: 0, parentId: "root1" },
+  ]);
+  assert.deepEqual(curated.map((c) => c.commentId), ["r2"]);
+
+  // 6. LLM URL resolution & strict loopback check
+  assert.equal(resolveChatUrl("https://open.bigmodel.cn/api/paas/v4"), "https://open.bigmodel.cn/api/paas/v4/chat/completions");
+  assert.equal(resolveChatUrl("https://dashscope.aliyuncs.com/compatible-mode"), "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions");
+  assert.equal(isLoopbackBaseUrl("http://[::1]:11434/v1"), true);
+  assert.equal(isLoopbackBaseUrl("https://localhost.example.com/v1"), false);
+
+  // 7. Empty customPrompt falls back to template prompt; leading newline doesn't emit blank chunk
+  const rec = normalizeImportedRecord({
+    recordId: "r_prompt",
+    metadata: { platform: "YOUTUBE", videoId: "abc12345678", pageNumber: 1, canonicalUrl: "https://youtu.be/abc12345678", title: "T" },
+  });
+  const composed = composeSingleVideoMaterial(rec, { templateId: "default_comprehensive", customPrompt: "" });
+  assert.ok(composed.includes(BUILT_IN_TEMPLATES[0].prompt.slice(0, 20)));
+  const noBlankChunks = splitIntoChunks("\n" + "a".repeat(160) + "\n" + "b".repeat(160), 200);
+  assert.ok(noBlankChunks.every((c) => c.replace(/^【多视频联合材料 第 \d+\/\d+ 部分】\n\n/, "").trim().length > 0));
 });

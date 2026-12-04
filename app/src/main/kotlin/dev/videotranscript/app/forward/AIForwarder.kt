@@ -117,18 +117,19 @@ class AIForwarder(
         subject: String,
         content: String,
     ): Result<File> = runCatching {
-        val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
-        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val exportDir = prepareExportDir()
+        val safeName = sanitizeExportSegment(fileName)
         val outFile = File(exportDir, safeName).apply { writeText(content, Charsets.UTF_8) }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
         val shareIntent = Intent(Intent.ACTION_SEND).apply {
             type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, subject)
+            clipData = ClipData.newRawUri(subject, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(shareIntent, "导出文件（$safeName）").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(chooser)
         outFile
@@ -143,8 +144,8 @@ class AIForwarder(
     ): ForwardOutcome {
         val effectiveFormat = resolveSupportedFileFormat(format, target)
         val outFile = runCatching {
-            val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
-            val safeId = videoId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val exportDir = prepareExportDir()
+            val safeId = sanitizeExportSegment(videoId)
             File(exportDir, "${safeId}_analysis.${effectiveFormat.extension}").apply {
                 writeText(content, Charsets.UTF_8)
             }
@@ -158,6 +159,7 @@ class AIForwarder(
                 type = effectiveFormat.mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, title)
+                clipData = ClipData.newRawUri(title, uri)
                 setPackage(target.packageName)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
             }
@@ -252,10 +254,11 @@ class AIForwarder(
             } else {
                 baseBody
             }
-            val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
-            val safeId = result.videoId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            val exportDir = prepareExportDir()
+            val safeId = sanitizeExportSegment(result.videoId)
+            val safeLang = sanitizeExportSegment(result.languageCode.ifBlank { "default" })
             val ext = if (effectiveFormat == ExportFormat.RAW) result.rawFormat.extension else effectiveFormat.extension
-            File(exportDir, "${safeId}_${result.languageCode}.$ext").apply {
+            File(exportDir, "${safeId}_${safeLang}.$ext").apply {
                 writeText(finalContent, Charsets.UTF_8)
             }
         }.getOrElse {
@@ -272,6 +275,7 @@ class AIForwarder(
                 type = effectiveFormat.mimeType
                 putExtra(Intent.EXTRA_STREAM, uri)
                 putExtra(Intent.EXTRA_SUBJECT, result.title)
+                clipData = ClipData.newRawUri(result.title, uri)
                 if (promptEnabled && prompt.isNotBlank()) {
                     putExtra(Intent.EXTRA_TEXT, prompt.trim())
                 }
@@ -319,10 +323,11 @@ class AIForwarder(
             type = format.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, subject)
+            clipData = ClipData.newRawUri(subject, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(shareIntent, "以文件分享完整字幕（${format.label}）").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         return runCatching {
             context.startActivity(chooser)
@@ -463,10 +468,11 @@ class AIForwarder(
 
     fun exportAndShareFile(result: TranscriptResult, format: ExportFormat): Result<File> = runCatching {
         val content = TranscriptExporter.export(result, format)
-        val exportDir = File(context.filesDir, "exports").apply { mkdirs() }
-        val safeTitle = result.videoId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val exportDir = prepareExportDir()
+        val safeTitle = sanitizeExportSegment(result.videoId)
+        val safeLang = sanitizeExportSegment(result.languageCode.ifBlank { "default" })
         val ext = if (format == ExportFormat.RAW) result.rawFormat.extension else format.extension
-        val outFile = File(exportDir, "${safeTitle}_${result.languageCode}.$ext")
+        val outFile = File(exportDir, "${safeTitle}_${safeLang}.$ext")
         outFile.writeText(content, Charsets.UTF_8)
 
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
@@ -474,10 +480,11 @@ class AIForwarder(
             type = format.mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             putExtra(Intent.EXTRA_SUBJECT, result.title)
+            clipData = ClipData.newRawUri(result.title, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(shareIntent, "导出字幕（${format.label}）").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(chooser)
         outFile
@@ -497,30 +504,65 @@ class AIForwarder(
             fullCleanText = result.cleanText,
             maxCharsPerPart = maxCharsPerPart,
         )
-        val exportDir = File(context.filesDir, "exports/chunks_${result.taskId.take(8)}").apply { mkdirs() }
-        val safeId = result.videoId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val rootExport = prepareExportDir()
+        val safeTask = sanitizeExportSegment(result.taskId.take(8))
+        val exportDir = File(rootExport, "chunks_$safeTask").apply { mkdirs() }
+        val safeId = sanitizeExportSegment(result.videoId)
+        val safeLang = sanitizeExportSegment(result.languageCode.ifBlank { "default" })
         val files = chunks.map { chunk ->
-            File(exportDir, "${safeId}_${result.languageCode}_part${chunk.index}of${chunk.total}.md").apply {
+            File(exportDir, "${safeId}_${safeLang}_part${chunk.index}of${chunk.total}.md").apply {
                 writeText(chunk.content, Charsets.UTF_8)
             }
         }
         val uris = ArrayList<Uri>(
             files.map { FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", it) },
         )
+        val clip = uris.firstOrNull()?.let { first ->
+            ClipData.newRawUri(result.title, first).apply {
+                for (i in 1 until uris.size) {
+                    addItem(ClipData.Item(uris[i]))
+                }
+            }
+        }
         val intent = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
             type = "text/markdown"
             putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
             putExtra(Intent.EXTRA_SUBJECT, "${result.title} (共 ${files.size} 段)")
+            if (clip != null) clipData = clip
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         val chooser = Intent.createChooser(intent, "分段导出字幕（共 ${files.size} 个文件）").apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
         context.startActivity(chooser)
         files
     }
 
+    private fun prepareExportDir(): File {
+        val dir = File(context.filesDir, "exports").apply { mkdirs() }
+        runCatching {
+            val cutoff = System.currentTimeMillis() - EXPORT_RETENTION_MS
+            val entries = dir.listFiles().orEmpty().sortedByDescending { it.lastModified() }
+            entries.forEachIndexed { idx, f ->
+                if (idx >= MAX_EXPORT_ENTRIES || f.lastModified() < cutoff) {
+                    f.deleteRecursively()
+                }
+            }
+        }
+        return dir
+    }
+
+    private fun sanitizeExportSegment(raw: String): String {
+        val cleaned = raw
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .trimStart('.')
+            .take(80)
+        return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "export" else cleaned
+    }
+
     companion object {
         const val LONG_TEXT_FILE_THRESHOLD = 60_000
+        private const val MAX_EXPORT_ENTRIES = 30
+        private const val EXPORT_RETENTION_MS = 24L * 60L * 60L * 1000L
     }
 }

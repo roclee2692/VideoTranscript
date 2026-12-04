@@ -125,6 +125,7 @@ fun LibraryScreen(
     onBatchFavorite: (Set<String>, Boolean) -> Unit,
     onBatchWatchLater: (Set<String>, Boolean) -> Unit,
     onCreateCollection: (String) -> Unit,
+    onCreateCollectionAndAssign: (Set<String>, String) -> Unit = { _, name -> onCreateCollection(name) },
     onDeleteCollectionKeepVideos: (String) -> Unit,
     onAddTasksToCollection: (Set<String>, String) -> Unit,
     onAddTagsToTasks: (Set<String>, List<String>) -> Unit,
@@ -508,7 +509,8 @@ fun LibraryScreen(
                                 }
                                 SwipeToDismissBoxValue.EndToStart -> {
                                     onSwipeDeleteRecord(item.taskId)
-                                    true
+                                    // Let Room removal remove the row cleanly so Undo restores in Settled state instead of stuck red
+                                    false
                                 }
                                 SwipeToDismissBoxValue.Settled -> false
                             }
@@ -674,12 +676,12 @@ fun LibraryScreen(
                 Button(
                     onClick = {
                         if (newColName.trim().isNotEmpty()) {
-                            onCreateCollection(newColName)
+                            onCreateCollectionAndAssign(targetIds, newColName)
                         }
                         pendingAssignCollectionTaskIds = null
                     },
                     enabled = newColName.trim().isNotEmpty(),
-                ) { Text("新建分组") }
+                ) { Text("新建并移入") }
             },
             dismissButton = {
                 TextButton(onClick = { pendingAssignCollectionTaskIds = null }) { Text("关闭") }

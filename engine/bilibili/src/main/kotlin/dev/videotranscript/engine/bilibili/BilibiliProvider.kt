@@ -360,6 +360,10 @@ class BilibiliProvider(
                     activeClient.newCall(request).execute().use { response ->
                         val code = response.code
                         if (code == 412 || code == 429) {
+                            // If hit via system HTTP proxy on an earlier attempt, allow falling through to directFallbackClient
+                            if (attempt < maxRetries && !BilibiliHttpFactory.isLocalTestHost(url.host)) {
+                                throw IOException("HTTP $code from Bilibili API (retrying via direct connection)")
+                            }
                             throw SubtitleExtractionException(
                                 errorType = SubtitleErrorType.PLATFORM_RATE_LIMITED,
                                 userMessage = "B 站触发风控限流 (HTTP $code)。若开启了海外代理/VPN，请在分流规则中将 bilibili.com、bili2233.cn、b23.tv、passport.bilibili.com 设为直连（DIRECT）后重试",

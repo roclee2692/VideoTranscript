@@ -41,6 +41,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -356,7 +357,7 @@ fun HomeScreen(
                     )
                 }
 
-                if (state.recentHistory.size > 1) {
+                if (state.recentHistory.size > 1 || activeFilter != HistoryFilter.ALL) {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         HistoryFilter.entries.forEach { filter ->
                             FilterChip(
@@ -375,16 +376,25 @@ fun HomeScreen(
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest),
                 ) {
-                    Text(
-                        text = if (state.recentHistory.isEmpty()) {
-                            "暂无记录。在 B 站或 YouTube 点击「分享 → VideoTranscript」，提取完成后会立即写入永久存储，重启不丢失。"
-                        } else {
-                            "当前筛选条件下暂无记录。"
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Column(
                         modifier = Modifier.padding(16.dp),
-                    )
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (state.recentHistory.isEmpty()) {
+                                "暂无记录。在 B 站或 YouTube 点击「分享 → VideoTranscript」，提取完成后会立即写入永久存储，重启不丢失。"
+                            } else {
+                                "当前筛选条件下暂无记录。"
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (state.recentHistory.isNotEmpty() && activeFilter != HistoryFilter.ALL) {
+                            TextButton(onClick = { activeFilter = HistoryFilter.ALL }) {
+                                Text("重置筛选（查看全部）")
+                            }
+                        }
+                    }
                 }
             }
         } else {

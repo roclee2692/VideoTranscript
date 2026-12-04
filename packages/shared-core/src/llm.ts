@@ -11,12 +11,41 @@ export interface LlmRunResult {
   completionTokens: number;
 }
 
-function resolveChatUrl(baseUrl: string): string {
+export function isLoopbackBaseUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl.trim()).hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+export function resolveChatUrl(baseUrl: string): string {
   const clean = baseUrl.trim().replace(/\/+$/, "");
   if (clean.endsWith("/chat/completions")) return clean;
-  if (clean.includes("api.deepseek.com") && !clean.includes("/v1")) return `${clean}/chat/completions`;
-  if (clean.includes("/v1") || clean.includes("/v3") || clean.includes("/compatible-mode")) return `${clean}/chat/completions`;
+  if (/\/compatible-mode$/i.test(clean)) return `${clean}/v1/chat/completions`;
+  if (clean.includes("api.deepseek.com") && !/\/v\d+$/i.test(clean)) return `${clean}/chat/completions`;
+  if (/\/v\d+(?:beta)?(?:\/openai)?$/i.test(clean) || /\/compatible-mode\/v\d+$/i.test(clean)) {
+    return `${clean}/chat/completions`;
+  }
   return `${clean}/v1/chat/completions`;
+}
+
+function extractMessageContent(rawContent: unknown): string {
+  if (typeof rawContent === "string") return rawContent.trim();
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object" && "text" in part && typeof (part as { text?: unknown }).text === "string") {
+          return (part as { text: string }).text;
+        }
+        return "";
+      })
+      .join("")
+      .trim();
+  }
+  return "";
 }
 
 export async function runOptionalLlmChat(
@@ -27,7 +56,7 @@ export async function runOptionalLlmChat(
 ): Promise<LlmRunResult> {
   if (!config.baseUrl.trim()) throw new Error("请填写 API Base URL");
   if (!config.model.trim()) throw new Error("请填写模型名称");
-  if (!config.apiKey.trim() && !config.baseUrl.includes("localhost") && !config.baseUrl.includes("127.0.0.1")) {
+  if (!config.apiKey.trim() && !isLoopbackBaseUrl(config.baseUrl)) {
     throw new Error("请填写 API Key（或直接使用免 API Key 的一键复制功能）");
   }
 
@@ -54,8 +83,17 @@ export async function runOptionalLlmChat(
   if (!resp.ok) {
     throw new Error(`模型服务返回 HTTP ${resp.status}：${text.slice(0, 180)}`);
   }
-  const data = JSON.parse(text);
-  const content = String(data?.choices?.[0]?.message?.content ?? "").trim();
+  let data: any;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`模型服务返回非 JSON 响应（请检查 Base URL）：${text.slice(0, 120)}`);
+  }
+  if (data?.error && data.error !== null) {
+    const msg = typeof data.error === "string" ? data.error : data.error?.message || JSON.stringify(data.error);
+    throw new Error(`模型接口错误：${String(msg).slice(0, 180)}`);
+  }
+  const content = extractMessageContent(data?.choices?.[0]?.message?.content);
   if (!content) throw new Error("模型返回了空内容，请重试或更换模型");
   return {
     content,

@@ -13,6 +13,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -62,23 +63,28 @@ def curate_comments(raw_comments: list[dict[str, Any]], max_curated: int = 40) -
         likes = int(c.get("likes") or 0)
         tags: list[str] = []
         score = math.log10(max(1, likes + 1)) * 12 + min(20.0, len(text) / 10.0)
+        has_signal = False
         if c.get("isPinned"):
             tags.append("作者置顶")
             score += 60
+            has_signal = True
         if c.get("isAuthor") and not c.get("isPinned"):
             tags.append("作者回复")
             score += 35
+            has_signal = True
         if FACT_RE.search(text):
             tags.append("事实/纠错/成本")
             score += 24
+            has_signal = True
         if TIME_RE.search(text):
             tags.append("含时间戳")
             score += 18
+            has_signal = True
+        if len(text) < 12 and not has_signal and likes < 20:
+            continue
         if c.get("parentId"):
             tags.append("楼中楼补充")
             score += 8
-        if len(text) < 12 and not tags and likes < 20:
-            continue
 
         item = dict(c)
         item["author"] = str(c.get("author") or "用户").strip().lstrip("@") or "用户"
@@ -224,17 +230,25 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
             for _ in range(5):
                 if cancel_event.is_set():
                     raise InterruptedError("任务已取消")
+                status_code = 0
+                location = ""
                 try:
-                    resp = c_direct.get(current)
+                    with c_direct.stream("GET", current) as resp:
+                        status_code = resp.status_code
+                        location = (resp.headers.get("location") or "").strip()
                 except Exception:
-                    resp = c_proxy.get(current)
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                    next_url = urljoin(current, resp.headers["location"].strip())
-                    validated, _ = extract_and_validate_video_url(next_url)
+                    with c_proxy.stream("GET", current) as resp:
+                        status_code = resp.status_code
+                        location = (resp.headers.get("location") or "").strip()
+                if status_code in (301, 302, 303, 307, 308) and location:
+                    next_url = urljoin(current, location)
+                    validated, next_plat = extract_and_validate_video_url(next_url)
+                    if next_plat != "BILIBILI":
+                        raise ValueError("短链重定向到非 Bilibili 域名，已拒绝")
                     current = validated
                     continue
-                break
-        return current
+                return current
+            raise ValueError("B 站短链重定向次数过多（超过 5 次）")
 
     with httpx.Client(headers=base_headers, follow_redirects=False, timeout=20.0, trust_env=False) as client_direct, \
             httpx.Client(headers=base_headers, follow_redirects=False, timeout=20.0, trust_env=True) as client_proxy:
@@ -251,7 +265,10 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
         if not m_bv and not m_av:
             raise ValueError("未能从 B 站链接中识别出 BV 号或 av 号")
         qs = parse_qs(urlparse(resolved_url).query)
-        page_num = int(qs.get("p", ["1"])[0] or "1")
+        try:
+            page_num = max(1, int((qs.get("p", ["1"])[0] or "1").strip()))
+        except ValueError:
+            page_num = 1
 
         view_query = f"bvid={m_bv.group(1)}" if m_bv else f"aid={m_av.group(1)}"
         view_resp = _bili_get(client_direct, client_proxy, f"https://api.bilibili.com/x/web-interface/view?{view_query}")
@@ -264,14 +281,21 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
         bvid = str(d.get("bvid") or (m_bv.group(1) if m_bv else f"av{m_av.group(1)}"))
         pages = d.get("pages") or []
         target_p = next((p for p in pages if p.get("page") == page_num), pages[0] if pages else {})
+        resolved_page = int(target_p.get("page") or page_num or 1)
         cid = target_p.get("cid") or d.get("cid")
         aid = d.get("aid")
 
-        nav_resp = _bili_get(client_direct, client_proxy, "https://api.bilibili.com/x/web-interface/nav")
-        nav = nav_resp.json() if (nav_resp.is_success and nav_resp.text.strip().startswith("{")) else {}
-        wbi = nav.get("data", {}).get("wbi_img", {})
-        raw_k = (wbi.get("img_url", "").split("/")[-1].split(".")[0]) + (wbi.get("sub_url", "").split("/")[-1].split(".")[0])
-        mixin_key = "".join(raw_k[i] for i in MIXIN_KEY_ENC_TAB if i < len(raw_k))[:32]
+        mixin_key = ""
+        try:
+            nav_resp = _bili_get(client_direct, client_proxy, "https://api.bilibili.com/x/web-interface/nav")
+            nav = nav_resp.json() if (nav_resp.is_success and nav_resp.text.strip().startswith("{")) else {}
+            wbi = ((nav.get("data") or {}).get("wbi_img") or {})
+            img_url = str(wbi.get("img_url") or "")
+            sub_url = str(wbi.get("sub_url") or "")
+            raw_k = (img_url.split("/")[-1].split(".")[0] if img_url else "") + (sub_url.split("/")[-1].split(".")[0] if sub_url else "")
+            mixin_key = "".join(raw_k[i] for i in MIXIN_KEY_ENC_TAB if i < len(raw_k))[:32]
+        except Exception:
+            mixin_key = ""
 
         transcript_data = None
         progress_cb("正在提取 Bilibili 字幕轨道…")
@@ -279,23 +303,28 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
             player_resp = _bili_get(client_direct, client_proxy, "https://api.bilibili.com/x/player/wbi/v2", params=_bili_sign({"bvid": bvid, "cid": cid}, mixin_key))
             if player_resp.is_success and player_resp.text.strip().startswith("{"):
                 player = player_resp.json()
-                subs = player.get("data", {}).get("subtitle", {}).get("subtitles") or []
+                subs = ((player.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
                 chosen = next((s for s in subs if str(s.get("lan", "")).startswith("zh") and not str(s.get("lan", "")).startswith("ai-")), subs[0] if subs else None)
                 if chosen and chosen.get("subtitle_url"):
-                    surl = chosen["subtitle_url"]
+                    surl = str(chosen["subtitle_url"]).strip()
                     if surl.startswith("//"):
                         surl = "https:" + surl
-                    raw_sub = _bili_get(client_direct, client_proxy, surl).text
-                    cues, clean_text = deduplicate_cues(parse_vtt_or_json3(raw_sub))
-                    transcript_data = {
-                        "languageCode": chosen.get("lan", "zh"),
-                        "languageName": chosen.get("lan_doc") or chosen.get("lan", "中文"),
-                        "isAutoGenerated": str(chosen.get("lan", "")).startswith("ai-"),
-                        "cleanText": clean_text,
-                        "rawSubtitle": raw_sub,
-                        "cues": cues,
-                        "wordCount": count_readable_units(clean_text),
-                    }
+                    elif surl.startswith("http://"):
+                        surl = "https://" + surl[len("http://"):]
+                    sub_resp = _bili_get(client_direct, client_proxy, surl, allow_cookie=False)
+                    if sub_resp.is_success and sub_resp.text.strip():
+                        raw_sub = sub_resp.text
+                        cues, clean_text = deduplicate_cues(parse_vtt_or_json3(raw_sub))
+                        if clean_text.strip():
+                            transcript_data = {
+                                "languageCode": chosen.get("lan", "zh"),
+                                "languageName": chosen.get("lan_doc") or chosen.get("lan", "中文"),
+                                "isAutoGenerated": str(chosen.get("lan", "")).startswith("ai-") or chosen.get("ai_type") == 1,
+                                "cleanText": clean_text,
+                                "rawSubtitle": raw_sub,
+                                "cues": cues,
+                                "wordCount": count_readable_units(clean_text),
+                            }
         except Exception:
             transcript_data = None
 
@@ -320,7 +349,7 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
                     if legacy_resp.is_success and legacy_resp.text.strip().startswith("{"):
                         rep = legacy_resp.json()
                 raw_list = []
-                top_upper = (rep.get("data") or {}).get("top", {}).get("upper")
+                top_upper = ((rep.get("data") or {}).get("top") or {}).get("upper")
                 if top_upper:
                     raw_list.append(_map_bili_reply(top_upper, bvid, True))
                 for r in (rep.get("data") or {}).get("replies") or []:
@@ -348,8 +377,8 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
             "metadata": {
                 "platform": "BILIBILI",
                 "videoId": bvid,
-                "pageNumber": page_num,
-                "canonicalUrl": f"https://www.bilibili.com/video/{bvid}" + (f"?p={page_num}" if page_num > 1 else ""),
+                "pageNumber": resolved_page,
+                "canonicalUrl": f"https://www.bilibili.com/video/{bvid}" + (f"?p={resolved_page}" if resolved_page > 1 else ""),
                 "title": d.get("title") or bvid,
                 "author": (d.get("owner") or {}).get("name") or "",
                 "description": d.get("desc") or "",
@@ -376,8 +405,46 @@ def _map_bili_reply(r: dict[str, Any], bvid: str, is_pinned: bool, parent_id: st
     }
 
 
+def _terminate_proc_group(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            proc.terminate()
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5)
+    except Exception:
+        pass
+
+
 def extract_youtube(url: str, include_comments: bool, cancel_event: threading.Event, progress_cb) -> dict[str, Any]:
-    timeout_sec = int(os.environ.get("REQUEST_TIMEOUT_SEC", "90"))
+    raw_timeout = os.environ.get("REQUEST_TIMEOUT_SEC", "90").strip()
+    try:
+        timeout_sec = max(10, int(raw_timeout)) if raw_timeout else 90
+    except ValueError:
+        timeout_sec = 90
     tmp_dir = Path(tempfile.mkdtemp(prefix="vt_yt_"))
     proc: subprocess.Popen[str] | None = None
     try:
@@ -387,6 +454,8 @@ def extract_youtube(url: str, include_comments: bool, cancel_event: threading.Ev
             "--no-simulate",
             "--skip-download",
             "--no-playlist",
+            "--playlist-items",
+            "1",
             "--ignore-no-formats-error",
             "--write-subs",
             "--write-auto-subs",
@@ -405,23 +474,25 @@ def extract_youtube(url: str, include_comments: bool, cancel_event: threading.Ev
                 "--extractor-args",
                 "youtube:max_comments=50,35,3,2;comment_sort=top",
             ])
-        args.append(url)
+        args.extend(["--", url])
 
         stdout_path = tmp_dir / "yt_stdout.json"
         stderr_path = tmp_dir / "yt_stderr.log"
+        deadline = time.time() + timeout_sec
         with open(stdout_path, "w", encoding="utf-8") as out_f, open(stderr_path, "w", encoding="utf-8") as err_f:
-            proc = subprocess.Popen(args, stdout=out_f, stderr=err_f, text=True)
-            deadline = time.time() + timeout_sec
+            proc = subprocess.Popen(
+                args,
+                stdout=out_f,
+                stderr=err_f,
+                text=True,
+                start_new_session=(os.name == "posix"),
+            )
             while proc.poll() is None:
                 if cancel_event.is_set():
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=3)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
+                    _terminate_proc_group(proc)
                     raise InterruptedError("任务已取消")
                 if time.time() > deadline:
-                    proc.kill()
+                    _terminate_proc_group(proc)
                     raise TimeoutError(f"yt-dlp 执行超过 {timeout_sec} 秒超时")
                 time.sleep(0.25)
 
@@ -463,16 +534,25 @@ def extract_youtube(url: str, include_comments: bool, cancel_event: threading.Ev
                 }
 
         if transcript_data is None and (manual_subs or auto_subs):
-            for is_auto, pool in ((False, manual_subs), (True, auto_subs)):
-                ordered = [k for k in preferred_langs if k in pool] + [k for k in pool.keys() if k not in preferred_langs]
-                for lang in ordered:
-                    tracks = pool.get(lang) or []
-                    chosen_track = next((t for t in tracks if t.get("ext") == "json3" and t.get("url")), None) or \
-                                   next((t for t in tracks if t.get("ext") == "vtt" and t.get("url")), None)
-                    if not chosen_track:
-                        continue
-                    try:
-                        with httpx.Client(timeout=20.0, follow_redirects=True) as client:
+            fallback_deadline = min(deadline + 30.0, time.time() + 30.0)
+            with httpx.Client(timeout=12.0, follow_redirects=True) as client:
+                for is_auto, pool in ((False, manual_subs), (True, auto_subs)):
+                    # Cap candidate languages to preferred langs + at most 2 native/other tracks (never scan 150+ auto-translated tracks)
+                    non_pref = [k for k in pool.keys() if k not in preferred_langs and (not is_auto or k.endswith("-orig"))]
+                    if not non_pref:
+                        non_pref = [k for k in pool.keys() if k not in preferred_langs]
+                    ordered = [k for k in preferred_langs if k in pool] + non_pref[:2]
+                    for lang in ordered:
+                        if cancel_event.is_set():
+                            raise InterruptedError("任务已取消")
+                        if time.time() > fallback_deadline:
+                            break
+                        tracks = pool.get(lang) or []
+                        chosen_track = next((t for t in tracks if t.get("ext") == "json3" and t.get("url")), None) or \
+                                       next((t for t in tracks if t.get("ext") == "vtt" and t.get("url")), None)
+                        if not chosen_track:
+                            continue
+                        try:
                             r = client.get(chosen_track["url"])
                             if r.is_success and r.text.strip():
                                 cues, clean_text = deduplicate_cues(parse_vtt_or_json3(r.text))
@@ -487,35 +567,38 @@ def extract_youtube(url: str, include_comments: bool, cancel_event: threading.Ev
                                         "wordCount": count_readable_units(clean_text),
                                     }
                                     break
-                    except Exception:
-                        continue
-                if transcript_data is not None:
-                    break
+                        except Exception:
+                            continue
+                    if transcript_data is not None or time.time() > fallback_deadline:
+                        break
 
         comments_data = None
-        if include_comments:
+        if include_comments and not cancel_event.is_set():
             raw_list: list[dict[str, Any]] = []
             source_method = "yt-dlp 热门评论采样"
             if yt_api_key and vid:
                 progress_cb("正在通过 YouTube Data API v3 采样评论…")
-                with httpx.Client(timeout=20.0) as client:
-                    r = client.get(
-                        "https://www.googleapis.com/youtube/v3/commentThreads",
-                        params={"part": "snippet,replies", "videoId": vid, "maxResults": 60, "order": "relevance", "textFormat": "plainText", "key": yt_api_key},
-                    )
-                    if r.is_success:
-                        source_method = "YouTube Data API v3"
-                        for it in r.json().get("items") or []:
-                            top = it.get("snippet", {}).get("topLevelComment", {}).get("snippet", {})
-                            main = {
-                                "commentId": str(it.get("id") or ""),
-                                "videoId": vid,
-                                "author": str(top.get("authorDisplayName") or "User"),
-                                "text": str(top.get("textOriginal") or "").strip(),
-                                "likes": int(top.get("likeCount") or 0),
-                                "replyCount": int(it.get("snippet", {}).get("totalReplyCount") or 0),
-                            }
-                            raw_list.append(main)
+                try:
+                    with httpx.Client(timeout=20.0) as client:
+                        r = client.get(
+                            "https://www.googleapis.com/youtube/v3/commentThreads",
+                            params={"part": "snippet,replies", "videoId": vid, "maxResults": 60, "order": "relevance", "textFormat": "plainText", "key": yt_api_key},
+                        )
+                        if r.is_success:
+                            source_method = "YouTube Data API v3"
+                            for it in (r.json().get("items") or []):
+                                top = ((it.get("snippet") or {}).get("topLevelComment") or {}).get("snippet") or {}
+                                main = {
+                                    "commentId": str(it.get("id") or ""),
+                                    "videoId": vid,
+                                    "author": str(top.get("authorDisplayName") or "User"),
+                                    "text": str(top.get("textOriginal") or "").strip(),
+                                    "likes": int(top.get("likeCount") or 0),
+                                    "replyCount": int((it.get("snippet") or {}).get("totalReplyCount") or 0),
+                                }
+                                raw_list.append(main)
+                except Exception:
+                    raw_list = []
             if not raw_list and isinstance(info.get("comments"), list):
                 for c in info["comments"]:
                     raw_list.append({
@@ -559,4 +642,6 @@ def extract_youtube(url: str, include_comments: bool, cancel_event: threading.Ev
             "comments": comments_data,
         }
     finally:
+        if proc is not None and proc.poll() is None:
+            _terminate_proc_group(proc)
         shutil.rmtree(tmp_dir, ignore_errors=True)
