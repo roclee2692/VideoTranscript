@@ -5,6 +5,7 @@ import {
   composeMultiVideoMaterial,
   composeSingleVideoMaterial,
   deleteCollectionKeepVideos,
+  deriveRecordStatus,
   estimateTokens,
   exportTransferBundle,
   formatClock,
@@ -57,6 +58,8 @@ export function App() {
   const [llmApiKey, setLlmApiKey] = useState("");
   const [llmResult, setLlmResult] = useState("");
   const [newColName, setNewColName] = useState("");
+  const [showImportBox, setShowImportBox] = useState(false);
+  const [importJsonDraft, setImportJsonDraft] = useState("");
 
   function detectFromTabUrl(url?: string, title?: string): DetectedVideo | null {
     if (!url) return null;
@@ -433,6 +436,30 @@ export function App() {
               >
                 多视频联合复制 ({selectedIds.size})
               </button>
+              {selectedIds.size > 0 && collections.length > 0 && (
+                <select
+                  className="vt-input"
+                  defaultValue=""
+                  onChange={async (e) => {
+                    const colId = e.target.value;
+                    if (!colId) return;
+                    for (const id of Array.from(selectedIds)) {
+                      const target = records.find((r) => r.recordId === id);
+                      if (!target) continue;
+                      const nextCols = Array.from(new Set([...(target.collectionIds ?? []), colId]));
+                      await db.records.update(id, { collectionIds: nextCols });
+                    }
+                    e.target.value = "";
+                    await refreshDb();
+                    setStatusMsg(`已将 ${selectedIds.size} 条记录加入所选分组`);
+                  }}
+                >
+                  <option value="">批量移入分组…</option>
+                  {collections.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
+                </select>
+              )}
               <button
                 onClick={async () => {
                   const bundle = await exportTransferBundle(db, "VideoTranscript-Extension");
@@ -441,22 +468,60 @@ export function App() {
               >
                 导出跨端 JSON
               </button>
-              <button
-                onClick={async () => {
-                  const raw = prompt("粘贴 VideoTranscript Schema v1 JSON：");
-                  if (!raw) return;
-                  try {
-                    const n = await importTransferBundle(db, raw);
-                    await refreshDb();
-                    setStatusMsg(`已导入 ${n} 条记录`);
-                  } catch (e) {
-                    setStatusMsg(`导入失败：${(e as Error).message}`);
-                  }
-                }}
-              >
-                导入 JSON
+              <button onClick={() => setShowImportBox((v) => !v)}>
+                {showImportBox ? "收起导入" : "导入 JSON"}
               </button>
             </div>
+            {showImportBox && (
+              <div className="vt-field" style={{ marginTop: 8 }}>
+                <label className="vt-meta">
+                  选择 JSON 文件或直接粘贴（避免弹窗失焦截断）：
+                  <input
+                    type="file"
+                    accept=".json"
+                    onChange={async (e) => {
+                      const f = e.target.files?.[0];
+                      if (!f) return;
+                      try {
+                        const n = await importTransferBundle(db, await f.text());
+                        await refreshDb();
+                        setShowImportBox(false);
+                        setImportJsonDraft("");
+                        setStatusMsg(`已导入 ${n} 条记录`);
+                      } catch (err) {
+                        setStatusMsg(`导入失败：${(err as Error).message}`);
+                      } finally {
+                        e.target.value = "";
+                      }
+                    }}
+                  />
+                </label>
+                <textarea
+                  className="vt-input"
+                  rows={4}
+                  placeholder='{"schemaVersion": 1, "records": [...]}'
+                  value={importJsonDraft}
+                  onChange={(e) => setImportJsonDraft(e.target.value)}
+                />
+                <button
+                  className="vt-primary"
+                  disabled={!importJsonDraft.trim().startsWith("{")}
+                  onClick={async () => {
+                    try {
+                      const n = await importTransferBundle(db, importJsonDraft);
+                      await refreshDb();
+                      setShowImportBox(false);
+                      setImportJsonDraft("");
+                      setStatusMsg(`已导入 ${n} 条记录`);
+                    } catch (err) {
+                      setStatusMsg(`导入失败：${(err as Error).message}`);
+                    }
+                  }}
+                >
+                  确认导入 JSON
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="vt-list">
@@ -466,7 +531,7 @@ export function App() {
               filteredRecords.map((rec) => (
                 <div key={rec.recordId} className="vt-card vt-item">
                   <div className="vt-row-between">
-                    <label className="vt-title-check">
+                    <div className="vt-title-check">
                       <input
                         type="checkbox"
                         checked={selectedIds.has(rec.recordId)}
@@ -480,19 +545,50 @@ export function App() {
                       <span
                         className="vt-link"
                         onClick={async () => {
-                          await db.records.update(rec.recordId, { lastUsedAtMs: Date.now() });
-                          setActiveRecord(rec);
+                          const now = Date.now();
+                          await db.records.update(rec.recordId, { lastUsedAtMs: now });
+                          setActiveRecord({ ...rec, lastUsedAtMs: now });
+                          refreshDb();
                           setTab("current");
                         }}
                       >
                         {rec.metadata.title || rec.metadata.videoId}
                       </span>
-                    </label>
+                    </div>
                     <div className="vt-actions">
+                      {collections.length > 0 && (
+                        <select
+                          className="vt-mini"
+                          defaultValue=""
+                          onChange={async (e) => {
+                            const colId = e.target.value;
+                            if (!colId) return;
+                            const existingCols = rec.collectionIds ?? [];
+                            const nextCols = existingCols.includes(colId)
+                              ? existingCols.filter((c) => c !== colId)
+                              : [...existingCols, colId];
+                            await db.records.update(rec.recordId, { collectionIds: nextCols });
+                            e.target.value = "";
+                            refreshDb();
+                          }}
+                        >
+                          <option value="">组({(rec.collectionIds ?? []).length})</option>
+                          {collections.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {(rec.collectionIds ?? []).includes(c.id) ? "✓ " : "+ "}
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <button
                         className="vt-mini"
                         onClick={async () => {
-                          await db.records.update(rec.recordId, { isFavorite: !rec.isFavorite });
+                          const nextFav = !rec.isFavorite;
+                          await db.records.update(rec.recordId, {
+                            isFavorite: nextFav,
+                            recordStatus: deriveRecordStatus(nextFav, rec.isWatchLater, rec.isLocked, rec.recordStatus),
+                          });
                           refreshDb();
                         }}
                       >
@@ -502,6 +598,12 @@ export function App() {
                         className="vt-mini"
                         onClick={async () => {
                           await db.records.delete(rec.recordId);
+                          if (selectedIds.has(rec.recordId)) {
+                            const next = new Set(selectedIds);
+                            next.delete(rec.recordId);
+                            setSelectedIds(next);
+                          }
+                          if (activeRecord?.recordId === rec.recordId) setActiveRecord(null);
                           refreshDb();
                         }}
                       >
@@ -578,7 +680,7 @@ export function App() {
           <div className="vt-card">
             <strong>关于、分享与开源共建</strong>
             <div className="vt-meta">
-              VideoTranscript v3.0.1 · GPL-3.0 免费开源 · 开发者：Raelon Veritas Lee (@roclee2692)
+              VideoTranscript v3.0.2 · GPL-3.0 免费开源 · 开发者：Raelon Veritas Lee (@roclee2692)
             </div>
             <div className="vt-meta">
               本地优先、无广告、无付费墙。欢迎 Star、提交 Issue / PR 参与开源共建，或通过 GitHub Sponsors 自愿赞助支持持续维护。

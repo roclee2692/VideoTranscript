@@ -3,6 +3,7 @@ import type {
   AutoCleanupPolicy,
   LibraryCollection,
   LibraryTag,
+  RecordStatus,
   TransferBundleV1,
   VideoRecord,
 } from "./types.ts";
@@ -108,22 +109,71 @@ export async function exportTransferBundle(
   };
 }
 
+export function deriveRecordStatus(
+  isFavorite: boolean,
+  isWatchLater: boolean,
+  isLocked: boolean,
+  current: RecordStatus = "NORMAL",
+): RecordStatus {
+  if (isLocked) return "LOCKED";
+  if (isFavorite) return "FAVORITE";
+  if (isWatchLater) return "WATCH_LATER";
+  if (current === "PROCESSED") return "PROCESSED";
+  return "NORMAL";
+}
+
+export function normalizeImportedRecord(raw: Partial<VideoRecord>): VideoRecord {
+  const now = Date.now();
+  const meta = raw.metadata ?? {
+    platform: "YOUTUBE" as const,
+    videoId: raw.recordId || `imp_${now.toString(36)}`,
+    pageNumber: 1,
+    canonicalUrl: "",
+    title: "未命名视频",
+  };
+  const pageNumber = Number(meta.pageNumber) > 0 ? Number(meta.pageNumber) : 1;
+  const videoKey = raw.videoKey || `${meta.platform}:${meta.videoId}:p${pageNumber}`;
+  const isFavorite = Boolean(raw.isFavorite);
+  const isWatchLater = Boolean(raw.isWatchLater);
+  const isLocked = Boolean(raw.isLocked);
+  const recordStatus = deriveRecordStatus(isFavorite, isWatchLater, isLocked, raw.recordStatus ?? "NORMAL");
+  return {
+    recordId: raw.recordId || `imp_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    videoKey,
+    metadata: { ...meta, pageNumber },
+    recordStatus,
+    isFavorite,
+    isWatchLater,
+    isLocked,
+    collectionIds: Array.isArray(raw.collectionIds) ? raw.collectionIds.filter((x): x is string => typeof x === "string") : [],
+    tagNames: Array.isArray(raw.tagNames) ? raw.tagNames.filter((x): x is string => typeof x === "string") : [],
+    createdAtMs: Number(raw.createdAtMs) > 0 ? Number(raw.createdAtMs) : now,
+    updatedAtMs: Number(raw.updatedAtMs) > 0 ? Number(raw.updatedAtMs) : now,
+    lastUsedAtMs: Number(raw.lastUsedAtMs) > 0 ? Number(raw.lastUsedAtMs) : Number(raw.updatedAtMs) || now,
+    transcript: raw.transcript,
+    comments: raw.comments,
+    analysis: raw.analysis,
+  };
+}
+
 export async function importTransferBundle(db: VideoTranscriptDexieDB, rawJson: string): Promise<number> {
   const parsed = JSON.parse(rawJson) as Partial<TransferBundleV1>;
   if (!parsed || !Array.isArray(parsed.records)) {
     throw new Error("无效的 VideoTranscript JSON 资料包格式");
   }
+  const normalizedRecords = parsed.records.map((r) => normalizeImportedRecord(r));
   await db.transaction("rw", db.collections, db.tags, db.records, async () => {
     if (Array.isArray(parsed.collections)) {
       await db.collections.bulkPut(parsed.collections);
     }
     if (Array.isArray(parsed.tags)) {
       for (const t of parsed.tags) {
+        if (!t?.name) continue;
         const exists = await db.tags.where("name").equalsIgnoreCase(t.name).first();
         if (!exists) await db.tags.put(t);
       }
     }
-    await db.records.bulkPut(parsed.records!);
+    await db.records.bulkPut(normalizedRecords);
   });
-  return parsed.records.length;
+  return normalizedRecords.length;
 }

@@ -9,6 +9,7 @@ import {
   curateComments,
   deduplicateAndCleanCues,
   deleteCollectionKeepVideos,
+  deriveRecordStatus,
   estimateTokens,
   exportTransferBundle,
   formatClock,
@@ -102,7 +103,11 @@ export function App() {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       setBackendAvailable(true);
-      setBackendInfo(`已连接自部署后端 · yt-dlp ${data.yt_dlp_version ?? "unknown"} · ${data.arch ?? ""}`);
+      if (data.auth_required && !backendToken.trim()) {
+        setBackendInfo(`已检测到自部署后端（已开启 ACCESS_TOKEN 保护）· 请先在「设置与清理」填入访问令牌后再提取`);
+      } else {
+        setBackendInfo(`已连接自部署后端 · yt-dlp ${data.yt_dlp_version ?? "unknown"} · ${data.arch ?? ""}`);
+      }
     } catch {
       setBackendAvailable(false);
       setBackendInfo("纯前端模式（未检测到自部署后端：支持字幕/评论导入清洗、资料库管理、多视频联合提示词拼接与跨端 JSON 交换）");
@@ -147,13 +152,32 @@ export function App() {
       const taskId: string = data.task_id;
       setActiveTaskId(taskId);
 
+      if (pollRef.current) {
+        window.clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
+
       pollRef.current = window.setInterval(async () => {
         try {
           const stResp = await fetch(`${apiRoot}/api/tasks/${taskId}`, { headers });
+          if (!stResp.ok) {
+            if (pollRef.current) {
+              window.clearInterval(pollRef.current);
+              pollRef.current = null;
+            }
+            setExtracting(false);
+            setActiveTaskId(null);
+            const errBody = await stResp.json().catch(() => ({}));
+            setErrorMsg(errBody.detail || `轮询任务状态失败：HTTP ${stResp.status}`);
+            return;
+          }
           const st = await stResp.json();
           if (st.stage) setStatusMsg(st.stage);
           if (st.status === "done" && st.result) {
-            if (pollRef.current) window.clearInterval(pollRef.current);
+            if (pollRef.current) {
+              window.clearInterval(pollRef.current);
+              pollRef.current = null;
+            }
             setExtracting(false);
             setActiveTaskId(null);
             const r = st.result;
@@ -179,14 +203,21 @@ export function App() {
             await saveRecordToDb(record);
             setStatusMsg(`提取成功：${record.metadata.title}（字幕 ${record.transcript?.wordCount ?? 0} 字 · 精选评论 ${record.comments?.curatedComments?.length ?? 0} 条）`);
           } else if (st.status === "failed" || st.status === "cancelled") {
-            if (pollRef.current) window.clearInterval(pollRef.current);
+            if (pollRef.current) {
+              window.clearInterval(pollRef.current);
+              pollRef.current = null;
+            }
             setExtracting(false);
             setActiveTaskId(null);
             setErrorMsg(st.error || (st.status === "cancelled" ? "任务已取消" : "提取失败"));
           }
         } catch (err) {
-          if (pollRef.current) window.clearInterval(pollRef.current);
+          if (pollRef.current) {
+            window.clearInterval(pollRef.current);
+            pollRef.current = null;
+          }
           setExtracting(false);
+          setActiveTaskId(null);
           setErrorMsg(`轮询任务状态失败：${(err as Error).message}`);
         }
       }, 1500);
@@ -414,6 +445,7 @@ export function App() {
                     if (!file) return;
                     if (!manualTitle) setManualTitle(file.name.replace(/\.[^.]+$/, ""));
                     setManualSubRaw(await file.text());
+                    e.target.value = "";
                   }}
                 />
               </label>
@@ -552,6 +584,8 @@ export function App() {
                       setStatusMsg(`成功导入 ${n} 条跨端视频记录`);
                     } catch (err) {
                       setErrorMsg(`导入失败：${(err as Error).message}`);
+                    } finally {
+                      e.target.value = "";
                     }
                   }}
                 />
@@ -612,11 +646,37 @@ export function App() {
                         复制第 {i + 1}/{arr.length} 段
                       </button>
                     ))}
+                  {collections.length > 0 && (
+                    <select
+                      className="input small"
+                      defaultValue=""
+                      onChange={async (e) => {
+                        const colId = e.target.value;
+                        if (!colId) return;
+                        for (const id of Array.from(selectedIds)) {
+                          const target = records.find((r) => r.recordId === id);
+                          if (!target) continue;
+                          const nextCols = Array.from(new Set([...(target.collectionIds ?? []), colId]));
+                          await db.records.update(id, { collectionIds: nextCols });
+                        }
+                        e.target.value = "";
+                        await refreshDb();
+                        setStatusMsg(`已将 ${selectedIds.size} 条记录加入所选分组`);
+                      }}
+                    >
+                      <option value="">批量移入分组…</option>
+                      {collections.map((c) => (
+                        <option key={c.id} value={c.id}>{c.name}</option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     className="btn danger"
                     onClick={async () => {
                       if (!confirm(`确认删除选中的 ${selectedIds.size} 条记录？`)) return;
-                      await db.records.bulkDelete(Array.from(selectedIds));
+                      const ids = Array.from(selectedIds);
+                      await db.records.bulkDelete(ids);
+                      if (activeRecord && selectedIds.has(activeRecord.recordId)) setActiveRecord(null);
                       setSelectedIds(new Set());
                       refreshDb();
                     }}
@@ -632,7 +692,7 @@ export function App() {
             {filteredRecords.map((rec) => (
               <div key={rec.recordId} className="record-item">
                 <div className="row between">
-                  <label className="check">
+                  <div className="check">
                     <input
                       type="checkbox"
                       checked={selectedIds.has(rec.recordId)}
@@ -646,19 +706,50 @@ export function App() {
                     <span
                       className="link"
                       onClick={async () => {
-                        await db.records.update(rec.recordId, { lastUsedAtMs: Date.now() });
-                        setActiveRecord(rec);
+                        const now = Date.now();
+                        await db.records.update(rec.recordId, { lastUsedAtMs: now });
+                        setActiveRecord({ ...rec, lastUsedAtMs: now });
+                        refreshDb();
                         setTab("extract");
                       }}
                     >
                       {rec.metadata.title}
                     </span>
-                  </label>
-                  <div className="row">
+                  </div>
+                  <div className="row wrap">
+                    {collections.length > 0 && (
+                      <select
+                        className="input small"
+                        defaultValue=""
+                        onChange={async (e) => {
+                          const colId = e.target.value;
+                          if (!colId) return;
+                          const existingCols = rec.collectionIds ?? [];
+                          const nextCols = existingCols.includes(colId)
+                            ? existingCols.filter((c) => c !== colId)
+                            : [...existingCols, colId];
+                          await db.records.update(rec.recordId, { collectionIds: nextCols });
+                          e.target.value = "";
+                          refreshDb();
+                        }}
+                      >
+                        <option value="">分组 ({(rec.collectionIds ?? []).length})</option>
+                        {collections.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {(rec.collectionIds ?? []).includes(c.id) ? "✓ 移出：" : "+ 加入："}
+                            {c.name}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     <button
                       className="btn tiny"
                       onClick={async () => {
-                        await db.records.update(rec.recordId, { isFavorite: !rec.isFavorite });
+                        const nextFav = !rec.isFavorite;
+                        await db.records.update(rec.recordId, {
+                          isFavorite: nextFav,
+                          recordStatus: deriveRecordStatus(nextFav, rec.isWatchLater, rec.isLocked, rec.recordStatus),
+                        });
                         refreshDb();
                       }}
                     >
@@ -667,7 +758,11 @@ export function App() {
                     <button
                       className="btn tiny"
                       onClick={async () => {
-                        await db.records.update(rec.recordId, { isLocked: !rec.isLocked });
+                        const nextLocked = !rec.isLocked;
+                        await db.records.update(rec.recordId, {
+                          isLocked: nextLocked,
+                          recordStatus: deriveRecordStatus(rec.isFavorite, rec.isWatchLater, nextLocked, rec.recordStatus),
+                        });
                         refreshDb();
                       }}
                     >
@@ -677,6 +772,12 @@ export function App() {
                       className="btn tiny danger"
                       onClick={async () => {
                         await db.records.delete(rec.recordId);
+                        if (selectedIds.has(rec.recordId)) {
+                          const next = new Set(selectedIds);
+                          next.delete(rec.recordId);
+                          setSelectedIds(next);
+                        }
+                        if (activeRecord?.recordId === rec.recordId) setActiveRecord(null);
                         refreshDb();
                       }}
                     >
@@ -796,7 +897,7 @@ export function App() {
           <section className="card">
             <h2>关于、分享与开源共建</h2>
             <p className="hint">
-              <strong>VideoTranscript v3.0.1</strong>（GPL-3.0 免费开源 · 本地优先 · 无广告无付费墙）<br />
+              <strong>VideoTranscript v3.0.2</strong>（GPL-3.0 免费开源 · 本地优先 · 无广告无付费墙）<br />
               开发者：<strong>Raelon Veritas Lee (@roclee2692)</strong>
             </p>
             <p className="hint">

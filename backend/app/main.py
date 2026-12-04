@@ -23,11 +23,16 @@ from pydantic import BaseModel
 from .extractors import extract_bilibili, extract_youtube
 from .url_guard import extract_and_validate_video_url
 
-app = FastAPI(title="VideoTranscript Self-Hosted API", version="3.0.0")
+app = FastAPI(title="VideoTranscript Self-Hosted API", version="3.0.2")
+
+def _parse_cors_origins(raw: str | None) -> list[str]:
+    origins = [o.strip() for o in (raw or "*").split(",") if o.strip()]
+    return origins or ["*"]
+
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=os.environ.get("CORS_ORIGINS", "*").split(","),
+    allow_origins=_parse_cors_origins(os.environ.get("CORS_ORIGINS", "*")),
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
@@ -42,6 +47,7 @@ _tasks_lock = threading.Lock()
 _tasks: dict[str, dict[str, Any]] = {}
 _cancel_events: dict[str, threading.Event] = {}
 MAX_TASKS = 50
+MAX_CONCURRENT_TASKS = max(1, int(os.environ.get("MAX_CONCURRENT_TASKS", "3")))
 
 
 def require_access_token(authorization: str | None = Header(default=None)) -> None:
@@ -78,7 +84,7 @@ def _prune_old_tasks() -> None:
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "3.0.1",
+        "version": "3.0.2",
         "auth_required": bool(os.environ.get("ACCESS_TOKEN", "").strip()),
         "yt_dlp_version": _ytdlp_version(),
         "arch": platform.machine(),
@@ -95,6 +101,9 @@ def start_extract(req: ExtractRequest, _: None = Depends(require_access_token)) 
     task_id = uuid.uuid4().hex[:12]
     cancel_ev = threading.Event()
     with _tasks_lock:
+        running_count = sum(1 for t in _tasks.values() if t["status"] == "running")
+        if running_count >= MAX_CONCURRENT_TASKS:
+            raise HTTPException(status_code=429, detail=f"当前并发提取任务已达上限（{MAX_CONCURRENT_TASKS}），请稍候再试")
         _prune_old_tasks()
         _tasks[task_id] = {
             "task_id": task_id,

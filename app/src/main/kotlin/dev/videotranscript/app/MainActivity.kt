@@ -129,6 +129,8 @@ private fun VideoTranscriptRoot(viewModel: MainViewModel) {
                     )
                     if (result == SnackbarResult.ActionPerformed) {
                         viewModel.undoLastDelete()
+                    } else {
+                        viewModel.commitPendingDeleteIfNotUndone()
                     }
                 }
             }

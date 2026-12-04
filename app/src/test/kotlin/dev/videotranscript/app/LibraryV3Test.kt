@@ -291,4 +291,56 @@ class LibraryV3Test {
         assertEquals(2, chunks.size)
         assertTrue(chunks.all { it.length <= 24_000 })
     }
+
+    @Test
+    fun regression_purgeSnapshotArtifactsCleansOrphanedFilesAndCachesWithoutTouchingRestoredRecords() = runTest {
+        val tmpDir = Files.createTempDirectory("vt_purge_test").toFile()
+        try {
+            val dao = FakeTranscriptHistoryDao()
+            val analysisDao = FakeVideoAnalysisCacheDao()
+            val store = DurableTranscriptStore(tmpDir)
+            val repo = HistoryRepository(dao, durableStore = store, analysisDao = analysisDao)
+            val analysisRepo = AnalysisRepository(analysisDao)
+
+            val saved = repo.save(makeTranscript("t_purge", "dQw4w9WgXcQ", "待删视频", "字幕正文"))
+            val vk = HistoryRepository.buildVideoKey(saved.platform, saved.videoId, saved.pageNumber)
+            store.persistAndVerifyTrack(
+                taskId = saved.taskId,
+                track = dev.videotranscript.core.model.SavedTrackTranscript(
+                    languageCode = "zh",
+                    languageName = "中文",
+                    languageFamily = "zh",
+                    origin = dev.videotranscript.core.model.SubtitleOrigin.MANUAL,
+                    rawFormat = RawSubtitleFormat.PLAIN,
+                    cues = saved.cues,
+                    cleanText = saved.cleanText,
+                    rawSubtitle = saved.rawSubtitle,
+                ),
+            )
+            analysisRepo.saveComments(
+                vk,
+                CommentCollection(
+                    platform = VideoPlatform.YOUTUBE,
+                    videoId = "dQw4w9WgXcQ",
+                    status = CommentFetchStatus.SUCCESS,
+                    rawComments = listOf(VideoComment("c1", "dQw4w9WgXcQ", "U", "评论内容")),
+                    curatedComments = listOf(VideoComment("c1", "dQw4w9WgXcQ", "U", "评论内容")),
+                ),
+            )
+            assertTrue(store.computeStorageBytes() > 0L)
+            assertNotNull(analysisRepo.loadComments(vk))
+
+            val snap = repo.deleteWithUndoSnapshot(saved.taskId)!!
+            // While Undo Snackbar is still open, files & cache stay intact
+            assertTrue(store.computeStorageBytes() > 0L)
+            assertNotNull(analysisRepo.loadComments(vk))
+
+            // Once Snackbar dismisses without Undo, purge cleans up durable files + orphaned cache
+            repo.purgeSnapshotArtifacts(snap)
+            assertEquals(0L, store.computeStorageBytes())
+            assertEquals(null, analysisRepo.loadComments(vk))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
 }

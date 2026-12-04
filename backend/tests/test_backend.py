@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.extractors import curate_comments, deduplicate_cues, parse_vtt_or_json3
-from app.main import app
+from app.main import _parse_cors_origins, _tasks, _tasks_lock, app
 from app.url_guard import extract_and_validate_video_url
 
 
@@ -16,6 +16,18 @@ def test_url_guard_allows_official_video_hosts_and_blocks_ssrf() -> None:
 
     u2, p2 = extract_and_validate_video_url("https://b23.tv/VIXY4Lv")
     assert p2 == "BILIBILI"
+
+    # Regression: glued Chinese share text after URL must NOT be captured into URL
+    u3, p3 = extract_and_validate_video_url("【超强科普】https://b23.tv/VIXY4Lv复制这段打开B站")
+    assert u3 == "https://b23.tv/VIXY4Lv" and p3 == "BILIBILI"
+
+    u4, p4 = extract_and_validate_video_url("推荐看这个https://youtu.be/jKpwmBlrVkM（强烈推荐）")
+    assert u4 == "https://youtu.be/jKpwmBlrVkM" and p4 == "YOUTUBE"
+
+    u5, p5 = extract_and_validate_video_url("https://www.bilibili.com/video/av170001，太好看了")
+    assert u5 == "https://www.bilibili.com/video/av170001" and p5 == "BILIBILI"
+
+    assert _parse_cors_origins("https://a.com, https://b.com ") == ["https://a.com", "https://b.com"]
 
     for bad in [
         "http://127.0.0.1:8080/admin",
@@ -76,3 +88,15 @@ def test_fastapi_health_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
 
     missing = client.get("/api/tasks/nonexistent")
     assert missing.status_code == 404
+
+    # Regression: concurrency cap rejects excess running jobs with HTTP 429
+    with _tasks_lock:
+        for i in range(3):
+            _tasks[f"busy_{i}"] = {"task_id": f"busy_{i}", "status": "running", "created_at": 1.0}
+    try:
+        busy_resp = client.post("/api/extract", json={"url": "https://youtu.be/jKpwmBlrVkM"})
+        assert busy_resp.status_code == 429
+    finally:
+        with _tasks_lock:
+            for i in range(3):
+                _tasks.pop(f"busy_{i}", None)
