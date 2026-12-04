@@ -247,19 +247,21 @@ def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.E
             raise InterruptedError("任务已取消")
 
         m_bv = re.search(r"(BV[A-Za-z0-9]{10,12})", resolved_url)
-        if not m_bv:
-            raise ValueError("未能从 B 站链接中识别出 BV 号")
-        bvid = m_bv.group(1)
+        m_av = None if m_bv else re.search(r"(?<![A-Za-z0-9])[aA][vV](\d+)", resolved_url)
+        if not m_bv and not m_av:
+            raise ValueError("未能从 B 站链接中识别出 BV 号或 av 号")
         qs = parse_qs(urlparse(resolved_url).query)
         page_num = int(qs.get("p", ["1"])[0] or "1")
 
-        view_resp = _bili_get(client_direct, client_proxy, f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}")
+        view_query = f"bvid={m_bv.group(1)}" if m_bv else f"aid={m_av.group(1)}"
+        view_resp = _bili_get(client_direct, client_proxy, f"https://api.bilibili.com/x/web-interface/view?{view_query}")
         if not view_resp.is_success or not view_resp.text.strip().startswith("{"):
             raise RuntimeError(f"B 站接口被风控或返回异常（HTTP {view_resp.status_code}）")
         view = view_resp.json()
         if view.get("code") != 0 or not view.get("data"):
             raise RuntimeError(f"B 站视频信息获取失败：{view.get('message')}")
         d = view["data"]
+        bvid = str(d.get("bvid") or (m_bv.group(1) if m_bv else f"av{m_av.group(1)}"))
         pages = d.get("pages") or []
         target_p = next((p for p in pages if p.get("page") == page_num), pages[0] if pages else {})
         cid = target_p.get("cid") or d.get("cid")

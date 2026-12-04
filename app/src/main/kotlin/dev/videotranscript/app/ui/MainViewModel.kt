@@ -967,8 +967,12 @@ class MainViewModel(
 
     fun swipeDeleteHistoryItem(taskId: String) {
         viewModelScope.launch {
+            val previousPending = pendingUndoSnapshot
             val snap = container.historyRepository.deleteWithUndoSnapshot(taskId) ?: return@launch
             pendingUndoSnapshot = snap
+            if (previousPending != null && previousPending.entity.taskId != snap.entity.taskId) {
+                container.historyRepository.purgeSnapshotArtifacts(previousPending)
+            }
             if (_uiState.value.currentTranscript?.taskId == taskId) {
                 _uiState.update { it.copy(currentTranscript = null, currentVideoContext = null, currentAnalysis = null) }
             }
@@ -982,6 +986,16 @@ class MainViewModel(
         viewModelScope.launch {
             container.historyRepository.restoreSnapshot(snap)
             _events.tryEmit(UiEvent.ShowMessage("已撤销删除：${snap.entity.title.take(20)}"))
+        }
+    }
+
+    /** Called when the Undo Snackbar expires/dismisses without Undo being clicked. */
+    fun commitPendingDeleteIfNotUndone() {
+        val snap = pendingUndoSnapshot ?: return
+        pendingUndoSnapshot = null
+        viewModelScope.launch {
+            container.historyRepository.purgeSnapshotArtifacts(snap)
+            refreshStorageStats()
         }
     }
 
@@ -1275,9 +1289,22 @@ class MainViewModel(
     private fun saveToHistoryAllowed(settings: UserSettings): Boolean = settings.saveHistory
 
     fun clearAllHistory() {
+        pendingUndoSnapshot = null
         viewModelScope.launch {
             container.historyRepository.clearAll()
             container.analysisRepository.clearAll()
+            _uiState.update {
+                it.copy(
+                    currentTranscript = null,
+                    currentVideoContext = null,
+                    currentAnalysis = null,
+                    qaTurns = emptyList(),
+                    selectedTaskIds = emptySet(),
+                    multiVideoBundlePreview = null,
+                    librarySearchMatchedIds = null,
+                )
+            }
+            refreshStorageStats()
             _events.tryEmit(UiEvent.ShowMessage("已清空全部本地历史记录、字幕文件与分析缓存"))
         }
     }
@@ -1306,6 +1333,7 @@ class MainViewModel(
 
     fun copyTranscriptText() {
         val transcript = _uiState.value.currentTranscript ?: return
+        viewModelScope.launch { container.historyRepository.markUsed(transcript.taskId) }
         val full = "${transcript.title}\n${transcript.canonicalUrl}\n\n${transcript.cleanText}"
         container.aiForwarder.copyPlainText(full, label = "VideoTranscript", showToast = false)
         _events.tryEmit(UiEvent.ShowMessage("已复制完整字幕（含标题与链接）"))
@@ -1332,6 +1360,7 @@ class MainViewModel(
 
     fun sendToAi(target: AiTarget = _uiState.value.settings.defaultAiTarget) {
         val transcript = _uiState.value.currentTranscript ?: return
+        viewModelScope.launch { container.historyRepository.markUsed(transcript.taskId) }
         val settings = _uiState.value.settings
         val outcome = container.aiForwarder.forwardResult(
             result = transcript,
@@ -1345,6 +1374,7 @@ class MainViewModel(
 
     fun shareFileToAi(format: ExportFormat = ExportFormat.MARKDOWN, target: AiTarget = _uiState.value.settings.defaultAiTarget) {
         val transcript = _uiState.value.currentTranscript ?: return
+        viewModelScope.launch { container.historyRepository.markUsed(transcript.taskId) }
         val settings = _uiState.value.settings
         val outcome = container.aiForwarder.shareFileToAi(
             result = transcript,
@@ -1365,6 +1395,7 @@ class MainViewModel(
 
     fun exportChunkedTranscript() {
         val transcript = _uiState.value.currentTranscript ?: return
+        viewModelScope.launch { container.historyRepository.markUsed(transcript.taskId) }
         val res = container.aiForwarder.exportChunkedFiles(transcript)
         res.onSuccess { files ->
             _events.tryEmit(UiEvent.ShowMessage("已生成 ${files.size} 个无损分段文件并打开分享"))

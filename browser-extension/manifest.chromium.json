@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "VideoTranscript — 字幕提取与 AI 观看决策助手",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "description": "本地提取 B站/YouTube 真实字幕与精选评论，管理多视频资料库，一键拼接 11 套 AI 分析模板并复制。",
   "permissions": ["storage", "activeTab", "sidePanel"],
   "host_permissions": [

@@ -84,7 +84,11 @@ const MIXIN_KEY_ENC_TAB = [
 
 async function getBiliMixinKey(): Promise<string> {
   const resp = await fetch("https://api.bilibili.com/x/web-interface/nav", { credentials: "include" });
-  const data = await resp.json();
+  const text = await resp.text();
+  if (!resp.ok || !text.trim().startsWith("{")) {
+    return "";
+  }
+  const data = JSON.parse(text);
   const imgUrl: string = data?.data?.wbi_img?.img_url ?? "";
   const subUrl: string = data?.data?.wbi_img?.sub_url ?? "";
   const imgKey = imgUrl.split("/").pop()?.split(".")[0] ?? "";

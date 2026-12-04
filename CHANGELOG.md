@@ -1,5 +1,22 @@
 # Changelog
 
+## [3.0.2] - 2026-12-04
+
+### Deep 3-Round Audit Fixes
+- **Android Storage & Lifecycle**:
+  - Added `HistoryRepository.purgeSnapshotArtifacts` and wired `MainActivity` Snackbar dismissal / overwrite in `MainViewModel` so swipe-deleted records whose Undo window expires no longer leak durable files or orphaned comment/analysis cache rows.
+  - Cleared all in-memory UI states (`currentTranscript`, `currentVideoContext`, `currentAnalysis`, `multiVideoBundlePreview`, `pendingUndoSnapshot`) in `clearAllHistory()`.
+  - Updated `lastUsedAtMs` on `copyTranscriptText`, `sendToAi`, `shareFileToAi`, and `exportChunkedTranscript` for accurate LRU tracking.
+- **Web & Cross-Browser Extension UX & Data Integrity**:
+  - Added per-record and batch "移入分组" (Assign to Collection) UI in both Web App and Browser Extension libraries.
+  - Decoupled clickable video titles from `<label>` checkboxes (no accidental multi-select toggle when opening a video), pruned `selectedIds` & `activeRecord` on single-record delete, and refreshed DB immediately after `lastUsedAtMs` updates.
+  - Added shared `deriveRecordStatus` & `normalizeImportedRecord` so un-favoriting / unlocking Android-imported records properly lifts LRU cleanup protection and records missing optional arrays never crash filters.
+  - Hardened Web polling against HTTP 404/500 infinite loops and overlapping intervals, added `auth_required` banner notice, reset `<input type="file">` values for repeatable uploads, replaced Extension `window.prompt()` JSON import with an inline file+textarea panel, and guarded Bilibili `/nav` HTTP 412 HTML responses.
+- **Backend Parsing, Concurrency & Docs**:
+  - Restricted `url_guard.py` `URL_RE` to ASCII URL characters so glued Chinese share copy (`https://b23.tv/xxx复制打开B站`, `https://youtu.be/xxx（推荐）`) parses cleanly.
+  - Added Bilibili `av` ID support alongside `BV` IDs in `extract_bilibili`.
+  - Trimmed whitespace in `CORS_ORIGINS`, added configurable `MAX_CONCURRENT_TASKS` (default 3, returning HTTP 429 on overload), and updated `docs/SELF_HOSTING.md` `yt-dlp` upgrade instructions for the non-root container image.
+
 ## [3.0.1] - 2026-12-04
 
 ### Bug Fixes & Hardening (Post-V3 Audit)

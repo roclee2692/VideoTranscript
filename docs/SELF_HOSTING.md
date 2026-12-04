@@ -68,11 +68,11 @@ cd .. && ./start-web.sh
   - `BILIBILI_SESSDATA`：仅在需要读取需登录的 B站 AI/CC 字幕时选填。
 - **数据备份与恢复**：
   - 浏览器本地资料库存在 IndexedDB 中，直接在 Web「资料库」页点 **「导出跨端 JSON (Schema v1)」** 即可备份，并在 Android / 浏览器扩展 / 其他浏览器点 **「导入跨端 JSON」** 无损恢复。
-- **更新 yt-dlp 解析引擎**：
+- **更新 yt-dlp 解析引擎**（镜像以非 root 用户 `appuser` 运行，推荐重建镜像以持久更新）：
   ```bash
-  docker compose exec videotranscript pip install -U yt-dlp
-  docker compose restart
+  docker compose build --no-cache && docker compose up -d
   ```
+  > 如需在运行中临时热更新（容器重建后会还原）：`docker compose exec -u root videotranscript pip install --no-cache-dir -U yt-dlp && docker compose restart`
 - **日志排查**：
   ```bash
   docker compose logs -f --tail=100

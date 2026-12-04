@@ -2,10 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   BUILT_IN_TEMPLATES,
+  DEFAULT_CLEANUP_POLICY,
   composeMultiVideoMaterial,
   composeSingleVideoMaterial,
   curateComments,
   deduplicateAndCleanCues,
+  deriveRecordStatus,
+  isRecordProtected,
+  normalizeImportedRecord,
   parseRawSubtitle,
   splitIntoChunks,
 } from "../src/index.ts";
@@ -111,4 +115,24 @@ test("regression: splitIntoChunks splits single oversized line and cleaner handl
   assert.equal(srv3Cues[0].startMs, 1500);
   assert.equal(srv3Cues[0].endMs, 4000);
   assert.equal(srv3Cues[0].text, "Hello YouTube srv3");
+});
+
+test("regression: deriveRecordStatus lifts LRU protection on unfavorite and normalizeImportedRecord fills missing arrays", () => {
+  const minimal = normalizeImportedRecord({
+    recordId: "min_1",
+    metadata: { platform: "YOUTUBE", videoId: "dQw4w9WgXcQ", pageNumber: 1, canonicalUrl: "https://youtu.be/dQw4w9WgXcQ", title: "Minimal" },
+    recordStatus: "FAVORITE",
+    isFavorite: true,
+  });
+  assert.deepEqual(minimal.collectionIds, []);
+  assert.deepEqual(minimal.tagNames, []);
+  assert.equal(isRecordProtected(minimal, DEFAULT_CLEANUP_POLICY), true);
+
+  const unfavorited = {
+    ...minimal,
+    isFavorite: false,
+    recordStatus: deriveRecordStatus(false, minimal.isWatchLater, minimal.isLocked, minimal.recordStatus),
+  };
+  assert.equal(unfavorited.recordStatus, "NORMAL");
+  assert.equal(isRecordProtected(unfavorited, DEFAULT_CLEANUP_POLICY), false);
 });

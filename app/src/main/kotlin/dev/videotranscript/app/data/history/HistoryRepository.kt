@@ -548,6 +548,20 @@ class HistoryRepository(
         if (snapshot.tagRefs.isNotEmpty()) dao.insertTagRefs(snapshot.tagRefs)
     }
 
+    /**
+     * Finalizes a swipe-delete once Snackbar Undo has been dismissed or superseded:
+     * deletes internal durable transcript files and removes orphaned comments/analysis caches
+     * ONLY if no remaining history row references that [DeletedRecordSnapshot.entity.videoKey].
+     */
+    suspend fun purgeSnapshotArtifacts(snapshot: DeletedRecordSnapshot) {
+        if (dao.findByTaskId(snapshot.entity.taskId) != null) return
+        if (dao.countByVideoKey(snapshot.entity.videoKey) == 0) {
+            analysisDao?.deleteCommentsByVideoKey(snapshot.entity.videoKey)
+            analysisDao?.deleteAnalysesByVideoKey(snapshot.entity.videoKey)
+        }
+        durableStore?.deleteTaskFiles(snapshot.entity.taskId)
+    }
+
     /** Permanently deletes a single task + its orphaned cache & internal durable files (never user exports). */
     suspend fun delete(taskId: String) {
         deleteBatchByTaskIds(listOf(taskId))

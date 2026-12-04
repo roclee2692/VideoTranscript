@@ -13,7 +13,7 @@ ALLOWED_HOST_SUFFIXES = (
     "youtu.be",
 )
 
-URL_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+URL_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.IGNORECASE)
 
 
 def extract_and_validate_video_url(raw_input: str) -> tuple[str, str]:
@@ -27,7 +27,7 @@ def extract_and_validate_video_url(raw_input: str) -> tuple[str, str]:
         raise ValueError("视频链接不能为空")
 
     m = URL_RE.search(text)
-    url = m.group(0).rstrip(".,;!?，。；！？") if m else text
+    url = m.group(0).rstrip(".,;:!?)'\"]") if m else text
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         raise ValueError("仅支持 http/https 视频链接")
