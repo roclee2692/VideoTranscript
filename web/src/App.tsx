@@ -796,7 +796,7 @@ export function App() {
           <section className="card">
             <h2>关于、分享与开源共建</h2>
             <p className="hint">
-              <strong>VideoTranscript v3.0.0</strong>（GPL-3.0 免费开源 · 本地优先 · 无广告无付费墙）<br />
+              <strong>VideoTranscript v3.0.1</strong>（GPL-3.0 免费开源 · 本地优先 · 无广告无付费墙）<br />
               开发者：<strong>Raelon Veritas Lee (@roclee2692)</strong>
             </p>
             <p className="hint">

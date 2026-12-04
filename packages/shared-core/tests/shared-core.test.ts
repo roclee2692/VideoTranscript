@@ -91,3 +91,24 @@ test("composes single and multi-video materials with 11 built-in templates and i
   assert.ok(multi.estimate.estimatedTokens > 0);
   assert.equal(splitIntoChunks(multi.fullText, 50_000).length, 1);
 });
+
+test("regression: splitIntoChunks splits single oversized line and cleaner handles NOTE & YouTube srv3 XML", () => {
+  const longSingleLine = "测".repeat(30_000);
+  const chunks = splitIntoChunks(longSingleLine, 24_000);
+  assert.equal(chunks.length, 2);
+  assert.ok(chunks.every((c) => c.length <= 24_000));
+  const reconstructed = chunks.map((c) => c.replace(/^【多视频联合材料 第 \d+\/\d+ 部分】\n\n/, "")).join("");
+  assert.equal(reconstructed.length, 30_000);
+
+  const vttWithNote = "WEBVTT\n\nNOTE arrow A --> B in comment\nshould be skipped\n\n00:00:01.000 --> 00:00:03.000\nReal cue";
+  const noteCues = parseRawSubtitle(vttWithNote);
+  assert.equal(noteCues.length, 1);
+  assert.equal(noteCues[0].text, "Real cue");
+
+  const srv3Xml = `<timedtext format="3"><body><p t="1500" d="2500"><s>Hello</s> <s>YouTube srv3</s></p></body></timedtext>`;
+  const srv3Cues = parseRawSubtitle(srv3Xml);
+  assert.equal(srv3Cues.length, 1);
+  assert.equal(srv3Cues[0].startMs, 1500);
+  assert.equal(srv3Cues[0].endMs, 4000);
+  assert.equal(srv3Cues[0].text, "Hello YouTube srv3");
+});

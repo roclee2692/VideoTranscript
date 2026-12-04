@@ -144,13 +144,13 @@ interface TranscriptHistoryDao {
         WHERE h.rowid IN (
             SELECT docid FROM transcript_fts WHERE transcript_fts MATCH :ftsQuery
         )
-        OR h.title LIKE '%' || :likeQuery || '%'
-        OR h.searchableText LIKE '%' || :likeQuery || '%'
-        OR h.videoId LIKE '%' || :likeQuery || '%'
+        OR h.title LIKE '%' || :likeQuery || '%' ESCAPE '\'
+        OR h.searchableText LIKE '%' || :likeQuery || '%' ESCAPE '\'
+        OR h.videoId LIKE '%' || :likeQuery || '%' ESCAPE '\'
         OR h.taskId IN (
             SELECT x.taskId FROM video_tag_cross_ref x
             INNER JOIN library_tags t ON t.id = x.tagId
-            WHERE t.name LIKE '%' || :likeQuery || '%'
+            WHERE t.name LIKE '%' || :likeQuery || '%' ESCAPE '\'
         )
         """,
     )

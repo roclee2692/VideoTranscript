@@ -51,11 +51,40 @@ export function App() {
   // Settings (stored locally in extension storage; zero external telemetry)
   const [ytApiKey, setYtApiKey] = useState("");
   const [backendUrl, setBackendUrl] = useState("");
+  const [backendToken, setBackendToken] = useState("");
   const [llmBaseUrl, setLlmBaseUrl] = useState("https://api.deepseek.com");
   const [llmModel, setLlmModel] = useState("deepseek-flash");
   const [llmApiKey, setLlmApiKey] = useState("");
   const [llmResult, setLlmResult] = useState("");
   const [newColName, setNewColName] = useState("");
+
+  function detectFromTabUrl(url?: string, title?: string): DetectedVideo | null {
+    if (!url) return null;
+    if (url.includes("bilibili.com/video/")) {
+      const bv = url.match(/(BV[A-Za-z0-9]{10,12})/)?.[1];
+      if (!bv) return null;
+      const p = Number(new URL(url).searchParams.get("p") ?? "1") || 1;
+      return {
+        platform: "BILIBILI",
+        videoId: bv,
+        pageNumber: p,
+        title: (title ?? bv).replace(/_哔哩哔哩.*$/, "").trim(),
+        url: p > 1 ? `https://www.bilibili.com/video/${bv}?p=${p}` : `https://www.bilibili.com/video/${bv}`,
+      };
+    }
+    if (url.includes("youtube.com/watch")) {
+      const v = new URL(url).searchParams.get("v");
+      if (!v || !/^[A-Za-z0-9_-]{11}$/.test(v)) return null;
+      return {
+        platform: "YOUTUBE",
+        videoId: v,
+        pageNumber: 1,
+        title: (title ?? v).replace(/\s*-\s*YouTube$/, "").trim(),
+        url: `https://www.youtube.com/watch?v=${v}`,
+      };
+    }
+    return null;
+  }
 
   async function refreshDb() {
     const [recs, cols] = await Promise.all([
@@ -68,19 +97,25 @@ export function App() {
 
   useEffect(() => {
     refreshDb();
-    extApi.storage?.local?.get(["vt_yt_key", "vt_backend_url", "vt_llm_base", "vt_llm_model", "vt_llm_key"], (res) => {
+    extApi.storage?.local?.get(["vt_yt_key", "vt_backend_url", "vt_backend_token", "vt_llm_base", "vt_llm_model", "vt_llm_key"], (res) => {
       if (res?.vt_yt_key) setYtApiKey(res.vt_yt_key);
       if (res?.vt_backend_url) setBackendUrl(res.vt_backend_url);
+      if (res?.vt_backend_token) setBackendToken(res.vt_backend_token);
       if (res?.vt_llm_base) setLlmBaseUrl(res.vt_llm_base);
       if (res?.vt_llm_model) setLlmModel(res.vt_llm_model);
       if (res?.vt_llm_key) setLlmApiKey(res.vt_llm_key);
     });
     extApi.tabs?.query({ active: true, currentWindow: true }, (tabs) => {
-      const tabId = tabs?.[0]?.id;
+      const tab = tabs?.[0];
+      const tabId = tab?.id;
       if (!tabId) return;
       extApi.tabs.sendMessage(tabId, { action: "getCurrentVideo" }, (resp) => {
         if (!extApi.runtime.lastError && resp?.videoId) {
           setDetected(resp);
+        } else {
+          // Fallback for already-open tabs or SPA navigation before content script injection
+          const fallback = detectFromTabUrl(tab.url, tab.title);
+          if (fallback) setDetected(fallback);
         }
       });
     });
@@ -102,6 +137,7 @@ export function App() {
         pageNumber: detected.pageNumber,
         youtubeApiKey: ytApiKey,
         backendUrl,
+        backendToken,
       },
       async (resp) => {
         setBusy(false);
@@ -208,6 +244,7 @@ export function App() {
       {
         vt_yt_key: ytApiKey.trim(),
         vt_backend_url: backendUrl.trim(),
+        vt_backend_token: backendToken.trim(),
         vt_llm_base: llmBaseUrl.trim(),
         vt_llm_model: llmModel.trim(),
         vt_llm_key: llmApiKey.trim(),
@@ -494,6 +531,10 @@ export function App() {
               <span>自部署后端地址（可选，如 http://127.0.0.1:8765）</span>
               <input className="vt-input" value={backendUrl} onChange={(e) => setBackendUrl(e.target.value)} placeholder="留空即纯本地运行" />
             </label>
+            <label className="vt-field">
+              <span>自部署后端访问令牌 ACCESS_TOKEN（可选，本地留空）</span>
+              <input className="vt-input" type="password" value={backendToken} onChange={(e) => setBackendToken(e.target.value)} />
+            </label>
             <hr />
             <strong>可选 OpenAI 兼容 / DeepSeek API（可留空，不影响一键复制）</strong>
             <label className="vt-field">
@@ -537,7 +578,7 @@ export function App() {
           <div className="vt-card">
             <strong>关于、分享与开源共建</strong>
             <div className="vt-meta">
-              VideoTranscript v3.0.0 · GPL-3.0 免费开源 · 开发者：Raelon Veritas Lee (@roclee2692)
+              VideoTranscript v3.0.1 · GPL-3.0 免费开源 · 开发者：Raelon Veritas Lee (@roclee2692)
             </div>
             <div className="vt-meta">
               本地优先、无广告、无付费墙。欢迎 Star、提交 Issue / PR 参与开源共建，或通过 GitHub Sponsors 自愿赞助支持持续维护。

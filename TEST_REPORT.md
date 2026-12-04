@@ -32,7 +32,7 @@
 
 | 检查项 | 实测结果 |
 | :--- | :--- |
-| Release ARM64 APK 构建（`:app:assembleRelease` · `v3.0.0`） | **通过** — `app/build/outputs/apk/release/app-arm64-v8a-release.apk`（25 MB，SHA-256：`f2ebaffd1d9d4acd6300bc627aabbe0c1fbfe531a13561338b21ae9a7fe599b0`） |
+| Release ARM64 APK 构建（`:app:assembleRelease` · `v3.0.1`） | **通过** — `app/build/outputs/apk/release/app-arm64-v8a-release.apk`（25 MB，SHA-256：`e69a67711a1364edd42ab5d9524d9cab96553066bf3d71dea2b626cc46de225d`） |
 | Room v3 → v4 无损迁移与冷启动 | **通过** — Redmi K80 覆盖安装，冷启动 `267 ms`，`AndroidRuntime:E` / `FATAL:E` 零崩溃，原有 3 条字幕完整保留 |
 | 字幕资料库独立数据源修复 | **通过** — 首页未选中任何视频时直接点击底部「资料库」Tab，立即展示 `字幕资料库 (3)`、`含评论` / `AI ✓` / `★ 收藏` / `已锁定` / `待看` 徽标与完整卡片信息，彻底消除“未提取字幕”误显示 |
 | 真机全流程交互实测（搜索 / 排序 / 滑动撤销 / 多选 / 分组 / 多视频拼接 / JSON 导出） | **通过（`AndroidRuntime:E` / `FATAL:E` 零崩溃）** — 在 Redmi K80 亮屏逐项实测：<br>1. **全文搜索**：输入 `Claude` 精准过滤出 1 条匹配记录；<br>2. **排序切换**：切「排序:视频标题」立即按标题重排，切回「最近提取」恢复时间序；<br>3. **右滑收藏**：右滑第 3 条卡片直接叠加 `★ 收藏` 且不覆盖原有 `待看`；<br>4. **左滑删除 + Snackbar 撤销**：左滑第 3 条后记录数从 `3 → 2`，弹出 `撤销` 按钮，点击立即恢复 `3` 并提示「已撤销删除」；<br>5. **可见菜单**：点击「更多操作」完整展开 7 项操作（收藏/待看/手动锁定/已处理/分组/标签/删除）；<br>6. **长按多选与批量分组**：长按卡片激活多选（`已选 1 条` → `已选 2 条`），新建分组 `Test Group` 并批量移入 2 条，按分组筛选精准显示 2 条；<br>7. **多视频联合处理**：打开「多视频联合分析材料（已选 2 个）」，完整渲染 11 套内置模板与 4 项内容开关，实时算出 `预计字符：25076 字 · 估算 Token：约 14452（±20%）`，点击「一键复制完整材料」正常；<br>8. **安全删除分组**：点「删除分组（保留视频）」弹出二次确认，确认后提示「已删除分组，所有视频字幕均已完好保留」，`字幕资料库 (3)` 全部 3 条完好无损；<br>9. **Schema v1 JSON 导出 & 详情页**：点击「导出」成功生成 JSON 并拉起系统分享面板；点击卡片进入详情页正常展示「返回资料库」、`字幕 / 评论 (70) / AI 分析 ✓` 与中英双轨切换 |
@@ -43,10 +43,10 @@
 
 | 检查项 | 实测结果 |
 | :--- | :--- |
-| 共享核心单元测试（`node --experimental-strip-types --test tests/shared-core.test.ts`） | **通过（3/3）** — 覆盖 11 套内置模板、SRT/VTT/JSON3 清洗与滚动字幕去重、多视频联合材料来源隔离/分段复制/Token 估算、跨平台 Schema v1 JSON 校验 |
+| 共享核心单元测试（`node --experimental-strip-types --test tests/shared-core.test.ts`） | **通过（4/4）** — 覆盖 11 套内置模板、SRT/VTT/JSON3/YouTube srv3 XML 清洗、WebVTT `NOTE` 注释忽略、单行超长分段切分、多视频联合材料来源隔离/Token 估算与跨平台 Schema v1 JSON 校验 |
 | TypeScript 静态类型检查（`browser-extension` & `web` `tsc --noEmit`） | **通过（0 错误）** |
-| Chromium (Chrome / Edge) MV3 扩展打包（`v3.0.0`） | **通过** — `browser-extension/dist/videotranscript-extension-chromium.zip`（SHA-256：`d59d57cf793727c60051a25e171cca786fcce7ca0c0fcf822e18eecda766b26d`） |
-| Firefox MV3 扩展打包（`v3.0.0`） | **通过** — `browser-extension/dist/videotranscript-extension-firefox.zip`（SHA-256：`d3da334c892b1d2b1c6c18d55fad9166fddb4d4163a618bbb68918303f8540dc`） |
+| Chromium (Chrome / Edge) MV3 扩展打包（`v3.0.1`） | **通过** — `browser-extension/dist/videotranscript-extension-chromium.zip`（SHA-256：`2c15351c6709818a53551db615ab892742079255e21b512223108939ef6f44c4`） |
+| Firefox MV3 扩展打包（`v3.0.1`） | **通过** — `browser-extension/dist/videotranscript-extension-firefox.zip`（SHA-256：`185f37c099dfcc01ffc74d4207e606084909235690f2fdebeabcdfd4e15223e3`） |
 
 ### 1.4 Web 端与自部署 FastAPI 后端
 
@@ -56,7 +56,7 @@
 | 后端单元测试（`PYTHONPATH=. pytest -v tests/test_backend.py`） | **通过（3/3，0.29s）** — 覆盖 URL 白名单与内网/环回 SSRF 拦截、字幕清洗与评论精选过滤、`/api/health` 与非法 URL 400 校验 |
 | FastAPI 静态前端托管 & 任务取消接口 | **通过** — `GET /` 返回 HTTP 200（直接托管 `web/dist`），`POST /api/tasks/{id}/cancel` 与 SSRF 防护（拒绝 `127.0.0.1` 与非白名单域名返回 HTTP 400）实测通过 |
 | **自部署后端 YouTube 真实视频提取实测**（`https://youtu.be/jKpwmBlrVkM`） | **通过（28.2s）** — 实测同时拉取人工中文字幕与热门评论：返回标题《AI破解黎曼猜想…》、时长 `1695000 ms`（28:15）、`zh` 人工字幕 **6,410 字 / 719 条时间轴**（与 Android 端实测字数完全一致）、以及 **38 条原始 / 38 条精选评论**（`yt-dlp 热门评论采样`） |
-| `docker compose config` 编排配置校验 | **通过** — `docker-compose.yml` 语法、默认 `127.0.0.1:8088` 仅本机绑定、数据卷与健康检查配置全部合法 |
+| `docker compose config` 编排配置校验 | **通过** — `docker-compose.yml` 语法、默认 `127.0.0.1:8765` 仅本机绑定与数据卷配置全部合法；`Dockerfile` 中 `HEALTHCHECK` 探测 `/api/health` 在开启 `ACCESS_TOKEN` 时亦返回 HTTP 200（`auth_required: true`），受保护提取/任务接口则严格要求 Bearer Token（401 拦截） |
 
 ---
 

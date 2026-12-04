@@ -5,6 +5,7 @@ set ACCESS_TOKEN in `.env` and place behind HTTPS reverse proxy (Caddy/Nginx).
 """
 from __future__ import annotations
 
+import hmac
 import os
 import platform
 import subprocess
@@ -47,7 +48,8 @@ def require_access_token(authorization: str | None = Header(default=None)) -> No
     expected = os.environ.get("ACCESS_TOKEN", "").strip()
     if not expected:
         return
-    if not authorization or authorization.strip() != f"Bearer {expected}":
+    provided = (authorization or "").strip()
+    if not hmac.compare_digest(provided, f"Bearer {expected}"):
         raise HTTPException(status_code=401, detail="缺少或无效的访问令牌 (ACCESS_TOKEN)")
 
 
@@ -73,10 +75,11 @@ def _prune_old_tasks() -> None:
 
 
 @app.get("/api/health")
-def health(_: None = Depends(require_access_token)) -> dict[str, Any]:
+def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "3.0.0",
+        "version": "3.0.1",
+        "auth_required": bool(os.environ.get("ACCESS_TOKEN", "").strip()),
         "yt_dlp_version": _ytdlp_version(),
         "arch": platform.machine(),
     }
@@ -117,9 +120,13 @@ def start_extract(req: ExtractRequest, _: None = Depends(require_access_token)) 
             else:
                 res = extract_youtube(clean_url, req.include_comments, cancel_ev, _progress)
             with _tasks_lock:
-                _tasks[task_id]["status"] = "done"
-                _tasks[task_id]["stage"] = "提取完成"
-                _tasks[task_id]["result"] = res
+                if cancel_ev.is_set():
+                    _tasks[task_id]["status"] = "cancelled"
+                    _tasks[task_id]["stage"] = "已取消"
+                else:
+                    _tasks[task_id]["status"] = "done"
+                    _tasks[task_id]["stage"] = "提取完成"
+                    _tasks[task_id]["result"] = res
         except InterruptedError:
             with _tasks_lock:
                 _tasks[task_id]["status"] = "cancelled"

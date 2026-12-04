@@ -148,12 +148,41 @@ object MultiVideoComposer {
     }
 
     fun splitIntoCopyChunks(fullText: String, maxCharsPerChunk: Int = 24_000): List<String> {
-        if (fullText.length <= maxCharsPerChunk) return listOf(fullText)
+        val safeMax = maxCharsPerChunk.coerceAtLeast(128)
+        if (fullText.length <= safeMax) return listOf(fullText)
+        val headerReserve = 40
+        val bodyBudget = (safeMax - headerReserve).coerceAtLeast(64)
         val lines = fullText.lines()
         val chunks = mutableListOf<String>()
         val current = StringBuilder()
+
+        fun flushOversizedLine(line: String) {
+            var offset = 0
+            while (offset < line.length) {
+                var end = (offset + bodyBudget).coerceAtMost(line.length)
+                if (end < line.length && Character.isHighSurrogate(line[end - 1])) {
+                    end = (end - 1).coerceAtLeast(offset + 1)
+                }
+                val slice = line.substring(offset, end)
+                if (end < line.length) {
+                    chunks.add(slice)
+                } else {
+                    current.append(slice).append('\n')
+                }
+                offset = end
+            }
+        }
+
         for (line in lines) {
-            if (current.isNotEmpty() && current.length + line.length + 1 > maxCharsPerChunk) {
+            if (line.length > bodyBudget) {
+                if (current.isNotEmpty()) {
+                    chunks.add(current.toString().trimEnd())
+                    current.setLength(0)
+                }
+                flushOversizedLine(line)
+                continue
+            }
+            if (current.isNotEmpty() && current.length + line.length + 1 > bodyBudget) {
                 chunks.add(current.toString().trimEnd())
                 current.setLength(0)
             }

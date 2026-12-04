@@ -19,9 +19,15 @@ import threading
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 import httpx
+
+from .url_guard import extract_and_validate_video_url
+
+VTT_TIME_LINE_RE = re.compile(
+    r"^\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)(?:\s|$)"
+)
 
 MIXIN_KEY_ENC_TAB = [
     46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
@@ -120,15 +126,26 @@ def parse_vtt_or_json3(raw: str) -> list[dict[str, Any]]:
     cues = []
     for block in re.split(r"\n\n+", trimmed.replace("\r\n", "\n")):
         lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
-        idx = next((i for i, ln in enumerate(lines) if "-->" in ln), -1)
-        if idx < 0:
+        if not lines:
             continue
-        parts = [p.strip().split()[0] for p in lines[idx].split("-->")]
+        first_upper = lines[0].upper()
+        if first_upper.startswith(("NOTE", "STYLE", "REGION")):
+            continue
+        match = None
+        idx = -1
+        for i, ln in enumerate(lines):
+            m = VTT_TIME_LINE_RE.match(ln)
+            if m:
+                match = m
+                idx = i
+                break
+        if match is None or idx < 0:
+            continue
         txt = re.sub(r"<[^>]+>", "", " ".join(lines[idx + 1 :]))
         txt = re.sub(r"\s+", " ", txt).strip()
         if not txt:
             continue
-        cues.append({"startMs": _ts_ms(parts[0]), "endMs": _ts_ms(parts[1]), "text": txt})
+        cues.append({"startMs": _ts_ms(match.group(1)), "endMs": _ts_ms(match.group(2)), "text": txt})
     return cues
 
 
@@ -172,31 +189,60 @@ def _bili_sign(params: dict[str, Any], mixin_key: str) -> dict[str, Any]:
 
 
 def extract_bilibili(url: str, include_comments: bool, cancel_event: threading.Event, progress_cb) -> dict[str, Any]:
-    headers = {
+    base_headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
         "Referer": "https://www.bilibili.com/",
     }
     sessdata = os.environ.get("BILIBILI_SESSDATA", "").strip()
-    if sessdata:
-        headers["Cookie"] = f"SESSDATA={sessdata}" if "SESSDATA=" not in sessdata else sessdata
+    cookie_header = (f"SESSDATA={sessdata}" if "SESSDATA=" not in sessdata else sessdata) if sessdata else ""
 
-    # Try direct connection first for Bilibili (avoids overseas VPN/proxy HTTP 412), fallback to env proxy
-    def _bili_get(client_direct: httpx.Client, client_proxy: httpx.Client, target_url: str, params: dict | None = None) -> httpx.Response:
+    # Try direct connection first for Bilibili (avoids overseas VPN/proxy HTTP 412), fallback to env proxy.
+    # Only send Bilibili Cookie to official api.bilibili.com endpoints (never across arbitrary redirects or CDNs).
+    def _bili_get(
+        client_direct: httpx.Client,
+        client_proxy: httpx.Client,
+        target_url: str,
+        params: dict | None = None,
+        allow_cookie: bool = True,
+    ) -> httpx.Response:
+        req_headers = {}
+        if allow_cookie and cookie_header and (urlparse(target_url).hostname or "").lower() == "api.bilibili.com":
+            req_headers["Cookie"] = cookie_header
         try:
-            r = client_direct.get(target_url, params=params)
+            r = client_direct.get(target_url, params=params, headers=req_headers)
             if r.is_success and (not target_url.startswith("https://api.bilibili.com") or r.text.strip().startswith("{")):
                 return r
         except Exception:
             pass
-        return client_proxy.get(target_url, params=params)
+        return client_proxy.get(target_url, params=params, headers=req_headers)
 
-    with httpx.Client(headers=headers, follow_redirects=True, timeout=20.0, trust_env=False) as client_direct, \
-            httpx.Client(headers=headers, follow_redirects=True, timeout=20.0, trust_env=True) as client_proxy:
+    def _resolve_shortlink_safely(short_url: str) -> str:
+        """Follows at most 5 shortlink hops without cookies and validates EVERY redirect target against SSRF allowlist."""
+        current = short_url
+        with httpx.Client(headers=base_headers, follow_redirects=False, timeout=15.0, trust_env=False) as c_direct, \
+                httpx.Client(headers=base_headers, follow_redirects=False, timeout=15.0, trust_env=True) as c_proxy:
+            for _ in range(5):
+                if cancel_event.is_set():
+                    raise InterruptedError("任务已取消")
+                try:
+                    resp = c_direct.get(current)
+                except Exception:
+                    resp = c_proxy.get(current)
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                    next_url = urljoin(current, resp.headers["location"].strip())
+                    validated, _ = extract_and_validate_video_url(next_url)
+                    current = validated
+                    continue
+                break
+        return current
+
+    with httpx.Client(headers=base_headers, follow_redirects=False, timeout=20.0, trust_env=False) as client_direct, \
+            httpx.Client(headers=base_headers, follow_redirects=False, timeout=20.0, trust_env=True) as client_proxy:
         progress_cb("正在解析 Bilibili 视频链接与分 P 信息…")
         resolved_url = url
-        if "b23.tv" in url or "bili2233.cn" in url:
-            r = _bili_get(client_direct, client_proxy, url)
-            resolved_url = str(r.url)
+        initial_host = (urlparse(url).hostname or "").lower().strip(".")
+        if initial_host in ("b23.tv", "bili2233.cn") or initial_host.endswith((".b23.tv", ".bili2233.cn")):
+            resolved_url = _resolve_shortlink_safely(url)
         if cancel_event.is_set():
             raise InterruptedError("任务已取消")
 

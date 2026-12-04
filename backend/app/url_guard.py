@@ -32,6 +32,9 @@ def extract_and_validate_video_url(raw_input: str) -> tuple[str, str]:
     if parsed.scheme not in ("http", "https"):
         raise ValueError("仅支持 http/https 视频链接")
 
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("出于安全限制，禁止在视频链接中携带用户信息")
+
     host = (parsed.hostname or "").lower().strip(".")
     if not host:
         raise ValueError("无法识别链接域名")
@@ -43,6 +46,13 @@ def extract_and_validate_video_url(raw_input: str) -> tuple[str, str]:
     except ValueError as exc:
         if "禁止直接请求" in str(exc):
             raise
+
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("无效的链接端口号")
+    if port not in (None, 80, 443):
+        raise ValueError(f"出于安全限制，禁止非标准端口（拒绝端口：{port}）")
 
     allowed = any(host == suffix or host.endswith(f".{suffix}") for suffix in ALLOWED_HOST_SUFFIXES)
     if not allowed:
