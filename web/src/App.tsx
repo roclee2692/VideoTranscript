@@ -14,6 +14,7 @@ import {
   exportTransferBundle,
   formatClock,
   importTransferBundle,
+  isLoopbackBaseUrl,
   parseRawSubtitle,
   runDexieAutoCleanup,
   runOptionalLlmChat,
@@ -82,7 +83,15 @@ export function App() {
       return DEFAULT_CLEANUP_POLICY;
     }
   });
-  const pollRef = useRef<number | null>(null);
+  const [maxRecordsDraft, setMaxRecordsDraft] = useState(() => String(cleanupPolicy.maxNormalRecords));
+  const pollTimerRef = useRef<number | null>(null);
+  const pollAbortRef = useRef<AbortController | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
+  const llmAbortRef = useRef<AbortController | null>(null);
+  const cleanupPolicyRef = useRef<AutoCleanupPolicy>(cleanupPolicy);
+  cleanupPolicyRef.current = cleanupPolicy;
+  const activeRecordIdRef = useRef<string | null>(null);
+  activeRecordIdRef.current = activeRecord?.recordId ?? null;
 
   const apiRoot = backendBaseUrl.trim().replace(/\/+$/, "");
 
@@ -95,132 +104,182 @@ export function App() {
     setCollections(cols);
   }
 
-  async function probeBackend() {
+  async function probeBackend(overrideRoot?: string, overrideToken?: string) {
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+    const root = (overrideRoot ?? backendBaseUrl).trim().replace(/\/+$/, "");
+    const tok = (overrideToken ?? backendToken).trim();
     try {
       const headers: Record<string, string> = {};
-      if (backendToken.trim()) headers.Authorization = `Bearer ${backendToken.trim()}`;
-      const resp = await fetch(`${apiRoot}/api/health`, { headers });
+      if (tok) headers.Authorization = `Bearer ${tok}`;
+      const resp = await fetch(`${root}/api/health`, { headers, signal: controller.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      if (controller.signal.aborted) return;
       setBackendAvailable(true);
-      if (data.auth_required && !backendToken.trim()) {
+      if (data.auth_required && !tok) {
         setBackendInfo(`已检测到自部署后端（已开启 ACCESS_TOKEN 保护）· 请先在「设置与清理」填入访问令牌后再提取`);
       } else {
         setBackendInfo(`已连接自部署后端 · yt-dlp ${data.yt_dlp_version ?? "unknown"} · ${data.arch ?? ""}`);
       }
-    } catch {
+    } catch (e) {
+      if ((e as Error).name === "AbortError") return;
       setBackendAvailable(false);
       setBackendInfo("纯前端模式（未检测到自部署后端：支持字幕/评论导入清洗、资料库管理、多视频联合提示词拼接与跨端 JSON 交换）");
     }
+  }
+
+  function stopPolling() {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    pollAbortRef.current?.abort();
+    pollAbortRef.current = null;
   }
 
   useEffect(() => {
     refreshDb();
     probeBackend();
     return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current);
+      stopPolling();
+      probeAbortRef.current?.abort();
+      llmAbortRef.current?.abort();
     };
-  }, [backendBaseUrl, backendToken]);
+  }, []);
 
-  async function saveRecordToDb(rec: VideoRecord) {
+  useEffect(() => {
+    llmAbortRef.current?.abort();
+    setLlmOutput("");
+  }, [activeRecord?.recordId]);
+
+  async function saveRecordToDb(rec: VideoRecord): Promise<number> {
     await db.records.put(rec);
-    if (cleanupPolicy.enabled) {
-      const removed = await runDexieAutoCleanup(db, cleanupPolicy, new Set([rec.recordId]));
-      if (removed.length > 0) {
-        setStatusMsg(`已保存记录，并按 LRU 规则自动清理 ${removed.length} 条最久未使用的普通记录`);
+    let removedCount = 0;
+    const policy = cleanupPolicyRef.current;
+    if (policy.enabled) {
+      const removed = await runDexieAutoCleanup(db, policy, new Set([rec.recordId]));
+      removedCount = removed.length;
+      if (removedCount > 0) {
+        const removedSet = new Set(removed);
+        setSelectedIds((prev) => {
+          const next = new Set(prev);
+          for (const id of removedSet) next.delete(id);
+          return next;
+        });
       }
     }
     setActiveRecord(rec);
     await refreshDb();
+    return removedCount;
   }
 
   async function handleBackendExtract() {
     if (!videoUrl.trim()) return;
+    stopPolling();
     setErrorMsg("");
     setExtracting(true);
     setStatusMsg("正在提交给自部署后端提取真实字幕与评论…");
+    const submitRoot = apiRoot;
+    const submitToken = backendToken.trim();
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (backendToken.trim()) headers.Authorization = `Bearer ${backendToken.trim()}`;
-      const resp = await fetch(`${apiRoot}/api/extract`, {
+      if (submitToken) headers.Authorization = `Bearer ${submitToken}`;
+      const resp = await fetch(`${submitRoot}/api/extract`, {
         method: "POST",
         headers,
         body: JSON.stringify({ url: videoUrl.trim(), include_comments: extractIncludeComments }),
       });
-      const data = await resp.json();
-      if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+      const rawText = await resp.text();
+      let data: any = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+      if (!resp.ok) throw new Error(data.detail || rawText.slice(0, 160) || `HTTP ${resp.status}`);
       const taskId: string = data.task_id;
       setActiveTaskId(taskId);
 
-      if (pollRef.current) {
-        window.clearInterval(pollRef.current);
-        pollRef.current = null;
-      }
+      const controller = new AbortController();
+      pollAbortRef.current = controller;
 
-      pollRef.current = window.setInterval(async () => {
-        try {
-          const stResp = await fetch(`${apiRoot}/api/tasks/${taskId}`, { headers });
-          if (!stResp.ok) {
-            if (pollRef.current) {
-              window.clearInterval(pollRef.current);
-              pollRef.current = null;
+      const scheduleNextPoll = () => {
+        if (controller.signal.aborted) return;
+        pollTimerRef.current = window.setTimeout(async () => {
+          if (controller.signal.aborted) return;
+          try {
+            const stResp = await fetch(`${submitRoot}/api/tasks/${encodeURIComponent(taskId)}`, {
+              headers,
+              signal: controller.signal,
+            });
+            const stText = await stResp.text();
+            let st: any = {};
+            try {
+              st = stText ? JSON.parse(stText) : {};
+            } catch {
+              st = {};
             }
+            if (!stResp.ok) {
+              stopPolling();
+              setExtracting(false);
+              setActiveTaskId(null);
+              setErrorMsg(st.detail || `轮询任务状态失败：HTTP ${stResp.status}`);
+              return;
+            }
+            if (st.stage) setStatusMsg(st.stage);
+            if (st.status === "done" && st.result) {
+              stopPolling();
+              setExtracting(false);
+              setActiveTaskId(null);
+              const r = st.result;
+              const now = Date.now();
+              const videoKey = `${r.metadata.platform}:${r.metadata.videoId}:p${r.metadata.pageNumber || 1}`;
+              const existing = await db.records.where("videoKey").equals(videoKey).first();
+              const record: VideoRecord = {
+                recordId: existing?.recordId ?? `web_${crypto.randomUUID().slice(0, 12)}`,
+                videoKey,
+                metadata: r.metadata,
+                recordStatus: existing?.recordStatus ?? "NORMAL",
+                isFavorite: existing?.isFavorite ?? false,
+                isWatchLater: existing?.isWatchLater ?? false,
+                isLocked: existing?.isLocked ?? false,
+                collectionIds: existing?.collectionIds ?? [],
+                tagNames: existing?.tagNames ?? [],
+                createdAtMs: existing?.createdAtMs ?? now,
+                updatedAtMs: now,
+                lastUsedAtMs: now,
+                transcript: r.transcript ?? existing?.transcript,
+                comments: r.comments ?? existing?.comments,
+                analysis: existing?.analysis,
+              };
+              const cleaned = await saveRecordToDb(record);
+              const cleanSuffix = cleaned > 0 ? `（已按 LRU 自动清理 ${cleaned} 条普通记录）` : "";
+              setStatusMsg(
+                `提取成功：${record.metadata.title}（字幕 ${record.transcript?.wordCount ?? 0} 字 · 精选评论 ${record.comments?.curatedComments?.length ?? 0} 条）${cleanSuffix}`,
+              );
+              return;
+            }
+            if (st.status === "failed" || st.status === "cancelled") {
+              stopPolling();
+              setExtracting(false);
+              setActiveTaskId(null);
+              setErrorMsg(st.error || (st.status === "cancelled" ? "任务已取消" : "提取失败"));
+              return;
+            }
+            scheduleNextPoll();
+          } catch (err) {
+            if ((err as Error).name === "AbortError") return;
+            stopPolling();
             setExtracting(false);
             setActiveTaskId(null);
-            const errBody = await stResp.json().catch(() => ({}));
-            setErrorMsg(errBody.detail || `轮询任务状态失败：HTTP ${stResp.status}`);
-            return;
+            setErrorMsg(`轮询任务状态失败：${(err as Error).message}`);
           }
-          const st = await stResp.json();
-          if (st.stage) setStatusMsg(st.stage);
-          if (st.status === "done" && st.result) {
-            if (pollRef.current) {
-              window.clearInterval(pollRef.current);
-              pollRef.current = null;
-            }
-            setExtracting(false);
-            setActiveTaskId(null);
-            const r = st.result;
-            const now = Date.now();
-            const videoKey = `${r.metadata.platform}:${r.metadata.videoId}:p${r.metadata.pageNumber || 1}`;
-            const existing = await db.records.where("videoKey").equals(videoKey).first();
-            const record: VideoRecord = {
-              recordId: existing?.recordId ?? `web_${crypto.randomUUID().slice(0, 12)}`,
-              videoKey,
-              metadata: r.metadata,
-              recordStatus: existing?.recordStatus ?? "NORMAL",
-              isFavorite: existing?.isFavorite ?? false,
-              isWatchLater: existing?.isWatchLater ?? false,
-              isLocked: existing?.isLocked ?? false,
-              collectionIds: existing?.collectionIds ?? [],
-              tagNames: existing?.tagNames ?? [],
-              createdAtMs: existing?.createdAtMs ?? now,
-              updatedAtMs: now,
-              lastUsedAtMs: now,
-              transcript: r.transcript ?? existing?.transcript,
-              comments: r.comments ?? existing?.comments,
-            };
-            await saveRecordToDb(record);
-            setStatusMsg(`提取成功：${record.metadata.title}（字幕 ${record.transcript?.wordCount ?? 0} 字 · 精选评论 ${record.comments?.curatedComments?.length ?? 0} 条）`);
-          } else if (st.status === "failed" || st.status === "cancelled") {
-            if (pollRef.current) {
-              window.clearInterval(pollRef.current);
-              pollRef.current = null;
-            }
-            setExtracting(false);
-            setActiveTaskId(null);
-            setErrorMsg(st.error || (st.status === "cancelled" ? "任务已取消" : "提取失败"));
-          }
-        } catch (err) {
-          if (pollRef.current) {
-            window.clearInterval(pollRef.current);
-            pollRef.current = null;
-          }
-          setExtracting(false);
-          setActiveTaskId(null);
-          setErrorMsg(`轮询任务状态失败：${(err as Error).message}`);
-        }
-      }, 1500);
+        }, 1500);
+      };
+
+      scheduleNextPoll();
     } catch (e) {
       setExtracting(false);
       setErrorMsg(`提交失败：${(e as Error).message}`);
@@ -307,12 +366,13 @@ export function App() {
           }
         : undefined,
     };
-    await saveRecordToDb(rec);
+    const lruRemovedCount = await saveRecordToDb(rec);
     setManualTitle("");
     setManualUrl("");
     setManualSubRaw("");
     setManualCommentsRaw("");
-    setStatusMsg(`已清洗并保存到本地 IndexedDB 资料库：${rec.metadata.title}`);
+    const cleanSuffix = lruRemovedCount > 0 ? `（已按 LRU 自动清理 ${lruRemovedCount} 条普通记录）` : "";
+    setStatusMsg(`已清洗并保存到本地 IndexedDB 资料库：${rec.metadata.title}${cleanSuffix}`);
   }
 
   const singleMaterial = useMemo(() => {
@@ -361,8 +421,33 @@ export function App() {
 
   async function copyToClipboard(text: string, label: string) {
     if (!text.trim()) return;
-    await navigator.clipboard.writeText(text);
-    setStatusMsg(`已复制${label}（${text.length} 字符），可直接粘贴到任意 AI 客户端。`);
+    setErrorMsg("");
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        throw new Error("clipboard unavailable");
+      }
+      setStatusMsg(`已复制${label}（${text.length} 字符），可直接粘贴到任意 AI 客户端。`);
+    } catch {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) {
+          setStatusMsg(`已复制${label}（${text.length} 字符），可直接粘贴到任意 AI 客户端。`);
+        } else {
+          setErrorMsg(`复制${label}失败：当前浏览器限制剪贴板权限，请手动全选复制。`);
+        }
+      } catch {
+        setErrorMsg(`复制${label}失败：当前非 HTTPS 环境不支持自动复制，请手动全选复制。`);
+      }
+    }
   }
 
   function downloadFile(name: string, content: string, mime = "text/plain;charset=utf-8") {
@@ -371,9 +456,13 @@ export function App() {
     const a = document.createElement("a");
     a.href = url;
     a.download = name;
+    document.body.appendChild(a);
     a.click();
-    URL.revokeObjectURL(url);
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+
+  const canRunOptionalLlm = Boolean(llmApiKey.trim() || isLoopbackBaseUrl(llmBaseUrl));
 
   return (
     <div className="app-shell">
@@ -496,11 +585,16 @@ export function App() {
                   <button className="btn primary" onClick={() => copyToClipboard(singleMaterial, "完整分析材料")}>一键复制完整材料</button>
                   <button className="btn" onClick={() => downloadFile(`${activeRecord.metadata.videoId}.md`, singleMaterial, "text/markdown")}>导出 MD</button>
                   <button className="btn" onClick={() => downloadFile(`${activeRecord.metadata.videoId}.txt`, activeRecord.transcript?.cleanText ?? "")}>导出 TXT</button>
-                  {llmApiKey && (
+                  {canRunOptionalLlm && (
                     <button
                       className="btn"
                       disabled={llmBusy}
                       onClick={async () => {
+                        llmAbortRef.current?.abort();
+                        const controller = new AbortController();
+                        llmAbortRef.current = controller;
+                        const targetRecordId = activeRecord.recordId;
+                        setErrorMsg("");
                         setLlmBusy(true);
                         setLlmOutput("");
                         try {
@@ -508,12 +602,16 @@ export function App() {
                             { baseUrl: llmBaseUrl, apiKey: llmApiKey, model: llmModel },
                             "你是严谨的视频分析助手，严格基于提供的数据作答。",
                             singleMaterial,
+                            controller.signal,
                           );
+                          if (controller.signal.aborted || activeRecordIdRef.current !== targetRecordId) return;
                           setLlmOutput(res.content);
+                          setStatusMsg(`可选 API 分析完成（${res.modelUsed}，${res.promptTokens + res.completionTokens} tokens）`);
                         } catch (e) {
+                          if ((e as Error).name === "AbortError") return;
                           setErrorMsg(`可选 API 调用失败：${(e as Error).message}`);
                         } finally {
-                          setLlmBusy(false);
+                          if (llmAbortRef.current === controller) setLlmBusy(false);
                         }
                       }}
                     >
@@ -578,6 +676,7 @@ export function App() {
                   onChange={async (e) => {
                     const f = e.target.files?.[0];
                     if (!f) return;
+                    setErrorMsg("");
                     try {
                       const n = await importTransferBundle(db, await f.text());
                       await refreshDb();
@@ -837,6 +936,7 @@ export function App() {
               <button
                 className="btn"
                 onClick={async () => {
+                  setErrorMsg("");
                   try {
                     const msg = await testOptionalLlmConnection({ baseUrl: llmBaseUrl, apiKey: llmApiKey, model: llmModel });
                     setStatusMsg(msg);
@@ -872,9 +972,22 @@ export function App() {
                   className="input"
                   type="number"
                   min={1}
-                  value={cleanupPolicy.maxNormalRecords}
+                  value={maxRecordsDraft}
                   onChange={(e) => {
-                    const next = { ...cleanupPolicy, maxNormalRecords: Math.max(1, Number(e.target.value) || 50) };
+                    const raw = e.target.value;
+                    setMaxRecordsDraft(raw);
+                    const parsed = parseInt(raw, 10);
+                    if (Number.isFinite(parsed) && parsed >= 1) {
+                      const next = { ...cleanupPolicy, maxNormalRecords: parsed };
+                      setCleanupPolicy(next);
+                      localStorage.setItem("vt_cleanup_policy", JSON.stringify(next));
+                    }
+                  }}
+                  onBlur={() => {
+                    const parsed = parseInt(maxRecordsDraft, 10);
+                    const clamped = Number.isFinite(parsed) && parsed >= 1 ? parsed : cleanupPolicy.maxNormalRecords;
+                    setMaxRecordsDraft(String(clamped));
+                    const next = { ...cleanupPolicy, maxNormalRecords: clamped };
                     setCleanupPolicy(next);
                     localStorage.setItem("vt_cleanup_policy", JSON.stringify(next));
                   }}
@@ -885,7 +998,16 @@ export function App() {
               className="btn"
               disabled={!cleanupPolicy.enabled}
               onClick={async () => {
-                const removed = await runDexieAutoCleanup(db, cleanupPolicy);
+                const activeProtected = activeRecord ? new Set([activeRecord.recordId]) : new Set<string>();
+                const removed = await runDexieAutoCleanup(db, cleanupPolicy, activeProtected);
+                if (removed.length > 0) {
+                  const removedSet = new Set(removed);
+                  setSelectedIds((prev) => {
+                    const next = new Set(prev);
+                    for (const id of removedSet) next.delete(id);
+                    return next;
+                  });
+                }
                 await refreshDb();
                 setStatusMsg(`已按 LRU 清理 ${removed.length} 条普通记录`);
               }}
@@ -897,7 +1019,7 @@ export function App() {
           <section className="card">
             <h2>关于、分享与开源共建</h2>
             <p className="hint">
-              <strong>VideoTranscript v3.0.2</strong>（GPL-3.0 免费开源 · 本地优先 · 无广告无付费墙）<br />
+              <strong>VideoTranscript v3.1.0</strong>（GPL-3.0 免费开源 · 本地优先 · 无广告无付费墙）<br />
               开发者：<strong>Raelon Veritas Lee (@roclee2692)</strong>
             </p>
             <p className="hint">
@@ -906,13 +1028,12 @@ export function App() {
             <div className="row wrap">
               <button
                 className="btn primary"
-                onClick={async () => {
+                onClick={() => {
                   const shareText =
                     "推荐免费开源（GPL-3.0）、本地优先的 B站/YouTube 字幕资料库与 AI 观看决策助手 VideoTranscript：\n" +
                     "项目主页：https://github.com/roclee2692/VideoTranscript\n" +
                     "发行版下载：https://github.com/roclee2692/VideoTranscript/releases/latest";
-                  await navigator.clipboard.writeText(shareText);
-                  setStatusMsg("已复制项目分享文案与下载链接");
+                  copyToClipboard(shareText, "项目分享文案与下载链接");
                 }}
               >
                 复制分享链接

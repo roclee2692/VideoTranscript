@@ -5,6 +5,7 @@ set ACCESS_TOKEN in `.env` and place behind HTTPS reverse proxy (Caddy/Nginx).
 """
 from __future__ import annotations
 
+import functools
 import hmac
 import os
 import platform
@@ -23,19 +24,36 @@ from pydantic import BaseModel
 from .extractors import extract_bilibili, extract_youtube
 from .url_guard import extract_and_validate_video_url
 
-app = FastAPI(title="VideoTranscript Self-Hosted API", version="3.0.2")
+APP_VERSION = "3.1.0"
+
+app = FastAPI(title="VideoTranscript Self-Hosted API", version=APP_VERSION)
+
+
+def _parse_int_env(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(minimum, int(raw))
+    except ValueError:
+        return default
+
 
 def _parse_cors_origins(raw: str | None) -> list[str]:
-    origins = [o.strip() for o in (raw or "*").split(",") if o.strip()]
-    return origins or ["*"]
+    """Parses comma-separated CORS origins. Empty/unset disables cross-origin access (same-origin only)."""
+    if not raw or not raw.strip():
+        return []
+    return [o.strip() for o in raw.split(",") if o.strip()]
 
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_parse_cors_origins(os.environ.get("CORS_ORIGINS", "*")),
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["*"],
-)
+_cors_origins = _parse_cors_origins(os.environ.get("CORS_ORIGINS", ""))
+if _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["*"],
+    )
 
 
 class ExtractRequest(BaseModel):
@@ -47,7 +65,7 @@ _tasks_lock = threading.Lock()
 _tasks: dict[str, dict[str, Any]] = {}
 _cancel_events: dict[str, threading.Event] = {}
 MAX_TASKS = 50
-MAX_CONCURRENT_TASKS = max(1, int(os.environ.get("MAX_CONCURRENT_TASKS", "3")))
+MAX_CONCURRENT_TASKS = _parse_int_env("MAX_CONCURRENT_TASKS", 3, minimum=1)
 
 
 def require_access_token(authorization: str | None = Header(default=None)) -> None:
@@ -59,6 +77,7 @@ def require_access_token(authorization: str | None = Header(default=None)) -> No
         raise HTTPException(status_code=401, detail="缺少或无效的访问令牌 (ACCESS_TOKEN)")
 
 
+@functools.lru_cache(maxsize=1)
 def _ytdlp_version() -> str:
     try:
         out = subprocess.check_output(["yt-dlp", "--version"], text=True, timeout=5).strip()
@@ -84,7 +103,7 @@ def _prune_old_tasks() -> None:
 def health() -> dict[str, Any]:
     return {
         "status": "ok",
-        "version": "3.0.2",
+        "version": APP_VERSION,
         "auth_required": bool(os.environ.get("ACCESS_TOKEN", "").strip()),
         "yt_dlp_version": _ytdlp_version(),
         "arch": platform.machine(),
@@ -142,8 +161,13 @@ def start_extract(req: ExtractRequest, _: None = Depends(require_access_token)) 
                 _tasks[task_id]["stage"] = "已取消"
         except Exception as exc:
             with _tasks_lock:
-                _tasks[task_id]["status"] = "failed"
-                _tasks[task_id]["error"] = str(exc)
+                if cancel_ev.is_set():
+                    _tasks[task_id]["status"] = "cancelled"
+                    _tasks[task_id]["stage"] = "已取消"
+                else:
+                    _tasks[task_id]["status"] = "failed"
+                    _tasks[task_id]["stage"] = "提取失败"
+                    _tasks[task_id]["error"] = str(exc)
 
     threading.Thread(target=_run, daemon=True).start()
     return {"task_id": task_id, "status": "running", "platform": plat}

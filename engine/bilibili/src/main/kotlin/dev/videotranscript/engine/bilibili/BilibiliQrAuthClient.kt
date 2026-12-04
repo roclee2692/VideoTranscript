@@ -104,10 +104,14 @@ class BilibiliQrAuthClient(
                             cookieMap[pair[0].trim()] = pair[1].trim()
                         }
                     }
-                    // 2. Fallback: extract from cross-domain redirect URL query params
-                    data.url.toHttpUrlOrNull()?.let { redirectUrl ->
+                    // 2. Fallback: extract raw encoded values from cross-domain redirect URL query params (preserve %2C / + in SESSDATA)
+                    data.url.toHttpUrlOrNull()?.encodedQuery?.let { encQuery ->
+                        val rawPairs = encQuery.split('&').mapNotNull { seg ->
+                            val idx = seg.indexOf('=')
+                            if (idx > 0) seg.substring(0, idx) to seg.substring(idx + 1) else null
+                        }.toMap()
                         for (key in listOf("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5")) {
-                            val v = redirectUrl.queryParameter(key)
+                            val v = rawPairs[key]?.trim()
                             if (!v.isNullOrBlank()) cookieMap.putIfAbsent(key, v)
                         }
                     }
@@ -131,16 +135,21 @@ class BilibiliQrAuthClient(
     }
 
     suspend fun verifyAccount(cookieHeader: String): BiliAccountProfile = withContext(Dispatchers.IO) {
-        if (cookieHeader.isBlank()) return@withContext BiliAccountProfile(isLoggedIn = false)
-        val url = "$apiBaseUrl/x/web-interface/nav".toHttpUrl()
-        val req = Request.Builder()
-            .url(url)
-            .get()
-            .header("User-Agent", DESKTOP_UA)
-            .header("Referer", "https://www.bilibili.com/")
-            .header("Cookie", cookieHeader)
-            .build()
+        val sanitizedCookie = cookieHeader
+            .replace("\r", "")
+            .replace("\n", "")
+            .filter { ch -> ch == '\t' || (ch.code in 0x20..0x7E) }
+            .trim()
+        if (sanitizedCookie.isBlank()) return@withContext BiliAccountProfile(isLoggedIn = false)
         runCatching {
+            val url = "$apiBaseUrl/x/web-interface/nav".toHttpUrl()
+            val req = Request.Builder()
+                .url(url)
+                .get()
+                .header("User-Agent", DESKTOP_UA)
+                .header("Referer", "https://www.bilibili.com/")
+                .header("Cookie", sanitizedCookie)
+                .build()
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return@use BiliAccountProfile(isLoggedIn = false)
                 val parsed = json.decodeFromString<NavProfileResponse>(resp.body?.string().orEmpty())

@@ -452,4 +452,31 @@ class YouTubeEngineTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `v3_1_0 track selector preserves native ASR track when video language metadata is null and code lacks -orig`() {
+        val jsonWithoutLang = """
+            {
+              "id": "noLang001",
+              "title": "Japanese Talk",
+              "duration": 180,
+              "language": null,
+              "subtitles": {},
+              "automatic_captions": {
+                "ja": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=noLang001&lang=ja", "name": "Japanese (auto-generated)"}],
+                "en": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=noLang001&lang=ja&tlang=en", "name": "English"}]
+              }
+            }
+        """.trimIndent()
+        val parsed = YouTubeTrackSelector.parseMetadata(jsonWithoutLang)
+        assertEquals(1, parsed.autoOriginalTracks.size)
+        assertEquals("ja", parsed.autoOriginalTracks.first().languageCode)
+        assertEquals(SubtitleOrigin.AUTO_ORIGINAL, parsed.autoOriginalTracks.first().origin)
+        assertTrue(parsed.autoTranslatedTracks.any { it.languageCode == "en" })
+        // Fallback selection for a non-zh/en Japanese video with no manual tracks selects native 'ja' ASR
+        val selected = YouTubeTrackSelector.selectTargetTracks(parsed, targetFamilies = listOf("ja"))
+        assertEquals(1, selected.size)
+        assertEquals("ja", selected.first().languageCode)
+        assertEquals(SubtitleOrigin.AUTO_ORIGINAL, selected.first().origin)
+    }
 }

@@ -8,29 +8,70 @@ package dev.videotranscript.app.data.ai
 import dev.videotranscript.core.model.LlmProviderPreset
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
-import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.net.URLEncoder
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+private suspend fun Call.awaitResponse(): Response = suspendCancellableCoroutine { cont ->
+    cont.invokeOnCancellation { runCatching { cancel() } }
+    enqueue(
+        object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                if (cont.isActive) {
+                    cont.resume(response)
+                } else {
+                    response.close()
+                }
+            }
+        },
+    )
+}
+
+private fun JsonElement?.asStringOrNull(): String? = (this as? JsonPrimitive)?.contentOrNull
+
+private fun JsonElement?.asIntOrNull(): Int? = (this as? JsonPrimitive)?.intOrNull
+
+private fun extractMessageText(element: JsonElement?): String = when (element) {
+    is JsonPrimitive -> element.contentOrNull.orEmpty().trim()
+    is JsonArray -> element.mapNotNull { part ->
+        when (part) {
+            is JsonPrimitive -> part.contentOrNull
+            is JsonObject -> part["text"].asStringOrNull()
+            else -> null
+        }
+    }.joinToString("").trim()
+    else -> ""
+}
 
 data class LlmRequestConfig(
     val preset: LlmProviderPreset = LlmProviderPreset.DEEPSEEK,
@@ -220,7 +261,7 @@ class OpenAiCompatibleLlmClient(
                         reqBuilder.header("X-Title", "VideoTranscript")
                     }
 
-                    httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    httpClient.newCall(reqBuilder.build()).awaitResponse().use { resp ->
                         val bodyStr = resp.body?.string().orEmpty()
                         when (resp.code) {
                             401 -> throw LlmException(
@@ -258,7 +299,7 @@ class OpenAiCompatibleLlmClient(
                                 "模型返回了无效 JSON：${bodyStr.take(180)}",
                             )
 
-                        root["error"]?.let { errEl ->
+                        root["error"]?.takeUnless { it is JsonNull }?.let { errEl ->
                             throw LlmException(
                                 LlmErrorCode.INVALID_RESPONSE,
                                 "模型接口错误：${errEl.toString().take(200)}",
@@ -267,10 +308,10 @@ class OpenAiCompatibleLlmClient(
 
                         val choices = root["choices"] as? JsonArray
                         val firstChoice = choices?.firstOrNull() as? JsonObject
-                        val finishReason = firstChoice?.get("finish_reason")?.jsonPrimitive?.contentOrNull.orEmpty()
+                        val finishReason = firstChoice?.get("finish_reason").asStringOrNull().orEmpty()
                         val messageObj = firstChoice?.get("message") as? JsonObject
-                        val rawContent = messageObj?.get("content")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
-                        val reasoningContent = messageObj?.get("reasoning_content")?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+                        val rawContent = extractMessageText(messageObj?.get("content"))
+                        val reasoningContent = extractMessageText(messageObj?.get("reasoning_content"))
                         val content = rawContent.ifBlank {
                             if (config.expectJsonObject && reasoningContent.contains('{') && reasoningContent.contains('}')) {
                                 reasoningContent
@@ -297,9 +338,9 @@ class OpenAiCompatibleLlmClient(
                         }
 
                         val usageObj = root["usage"] as? JsonObject
-                        val promptTok = usageObj?.get("prompt_tokens")?.jsonPrimitive?.intOrNull ?: 0
-                        val compTok = usageObj?.get("completion_tokens")?.jsonPrimitive?.intOrNull ?: 0
-                        val actualModel = root["model"]?.jsonPrimitive?.contentOrNull ?: config.model
+                        val promptTok = usageObj?.get("prompt_tokens").asIntOrNull() ?: 0
+                        val compTok = usageObj?.get("completion_tokens").asIntOrNull() ?: 0
+                        val actualModel = root["model"].asStringOrNull() ?: config.model
 
                         LlmResponse(
                             content = content,
@@ -329,15 +370,22 @@ class OpenAiCompatibleLlmClient(
     override suspend fun fetchModels(config: LlmRequestConfig, freeOnly: Boolean): List<String> =
         withContext(Dispatchers.IO) {
             val baseUrl = config.baseUrl.trim().trimEnd('/')
+            if (baseUrl.isBlank() || (!baseUrl.startsWith("http://") && !baseUrl.startsWith("https://"))) {
+                throw LlmException(LlmErrorCode.INVALID_RESPONSE, "API Base URL 格式无效，请填写 http(s):// 开头的地址")
+            }
             val url = resolveModelsUrl(baseUrl)
             val reqBuilder = Request.Builder()
                 .url(url)
                 .get()
-                .header("User-Agent", "VideoTranscript-Android/2.0")
+                .header("User-Agent", "VideoTranscript-Android/3.1")
             if (config.apiKey.isNotBlank()) {
                 reqBuilder.header("Authorization", "Bearer ${config.apiKey}")
             }
-            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+            if (config.preset == LlmProviderPreset.OPENROUTER || baseUrl.contains("openrouter.ai")) {
+                reqBuilder.header("HTTP-Referer", "https://github.com/roclee2692/VideoTranscript")
+                reqBuilder.header("X-Title", "VideoTranscript")
+            }
+            httpClient.newCall(reqBuilder.build()).awaitResponse().use { resp ->
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     throw LlmException(
@@ -346,10 +394,14 @@ class OpenAiCompatibleLlmClient(
                         resp.code,
                     )
                 }
-                val root = json.parseToJsonElement(bodyStr).jsonObject
+                val root = runCatching { json.parseToJsonElement(bodyStr).jsonObject }.getOrNull()
+                    ?: throw LlmException(
+                        LlmErrorCode.INVALID_RESPONSE,
+                        "模型列表返回了无效 JSON：${bodyStr.take(180)}",
+                    )
                 val data = root["data"] as? JsonArray ?: return@use emptyList()
                 val ids = data.mapNotNull { el ->
-                    (el as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull?.trim()
+                    (el as? JsonObject)?.get("id").asStringOrNull()?.trim()
                 }.distinct().sorted()
                 if (!freeOnly) {
                     ids
@@ -380,20 +432,20 @@ class OpenAiCompatibleLlmClient(
         val clean = baseUrl.trim().trimEnd('/')
         return when {
             clean.endsWith("/chat/completions") -> clean
-            clean.contains("api.deepseek.com") && !clean.contains("/v1") -> "$clean/chat/completions"
-            clean.endsWith("/openai") || clean.contains("/v1") || clean.contains("/v3") || clean.contains("/compatible-mode") ->
-                "$clean/chat/completions"
+            clean.endsWith("/compatible-mode") -> "$clean/v1/chat/completions"
+            clean.contains("api.deepseek.com") && !VERSION_SUFFIX_REGEX.containsMatchIn(clean) -> "$clean/chat/completions"
+            clean.endsWith("/openai") || VERSION_SUFFIX_REGEX.containsMatchIn(clean) -> "$clean/chat/completions"
             else -> "$clean/v1/chat/completions"
         }
     }
 
     internal fun resolveModelsUrl(baseUrl: String): String {
-        val clean = baseUrl.trim().trimEnd('/')
+        val clean = baseUrl.trim().trimEnd('/').removeSuffix("/chat/completions")
         return when {
             clean.endsWith("/models") -> clean
-            clean.contains("api.deepseek.com") && !clean.contains("/v1") -> "$clean/models"
-            clean.endsWith("/openai") || clean.contains("/v1") || clean.contains("/v3") || clean.contains("/compatible-mode") ->
-                "$clean/models"
+            clean.endsWith("/compatible-mode") -> "$clean/v1/models"
+            clean.contains("api.deepseek.com") && !VERSION_SUFFIX_REGEX.containsMatchIn(clean) -> "$clean/models"
+            clean.endsWith("/openai") || VERSION_SUFFIX_REGEX.containsMatchIn(clean) -> "$clean/models"
             else -> "$clean/v1/models"
         }
     }
@@ -402,13 +454,15 @@ class OpenAiCompatibleLlmClient(
         val obj = json.parseToJsonElement(body).jsonObject
         val err = obj["error"]
         when (err) {
-            is JsonObject -> err["message"]?.jsonPrimitive?.contentOrNull ?: body.take(180)
+            is JsonObject -> err["message"].asStringOrNull() ?: body.take(180)
             is JsonPrimitive -> err.contentOrNull ?: body.take(180)
             else -> body.take(180)
         }
     }.getOrDefault(body.take(180))
 
     companion object {
+        private val VERSION_SUFFIX_REGEX = Regex("/v\\d+(?:beta)?(?:/openai)?$", RegexOption.IGNORE_CASE)
+
         fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(18, TimeUnit.SECONDS)
             .readTimeout(180, TimeUnit.SECONDS)
@@ -462,7 +516,7 @@ object OpenRouterOAuthHelper {
             .post(payload.toRequestBody(jsonMedia))
             .header("Content-Type", "application/json")
             .build()
-        httpClient.newCall(req).execute().use { resp ->
+        httpClient.newCall(req).awaitResponse().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 throw LlmException(
@@ -471,8 +525,9 @@ object OpenRouterOAuthHelper {
                     resp.code,
                 )
             }
-            val root = json.parseToJsonElement(body).jsonObject
-            val key = root["key"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+                ?: throw LlmException(LlmErrorCode.INVALID_RESPONSE, "OpenRouter 返回了无效 JSON")
+            val key = root["key"].asStringOrNull().orEmpty()
             if (key.isBlank()) {
                 throw LlmException(LlmErrorCode.INVALID_RESPONSE, "OpenRouter 未返回有效 API Key")
             }

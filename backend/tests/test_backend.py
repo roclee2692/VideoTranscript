@@ -28,6 +28,8 @@ def test_url_guard_allows_official_video_hosts_and_blocks_ssrf() -> None:
     assert u5 == "https://www.bilibili.com/video/av170001" and p5 == "BILIBILI"
 
     assert _parse_cors_origins("https://a.com, https://b.com ") == ["https://a.com", "https://b.com"]
+    assert _parse_cors_origins("") == []
+    assert _parse_cors_origins(None) == []
 
     for bad in [
         "http://127.0.0.1:8080/admin",
@@ -37,6 +39,8 @@ def test_url_guard_allows_official_video_hosts_and_blocks_ssrf() -> None:
         "https://youtube.com:8080/watch?v=dQw4w9WgXcQ",
         "http://b23.tv:22/",
         "https://attacker@www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://..bilibili.com/video/BV1GJ411x7h7",
     ]:
         with pytest.raises(ValueError):
             extract_and_validate_video_url(bad)
@@ -60,8 +64,74 @@ def test_subtitle_cleaning_and_comment_curation() -> None:
         {"commentId": "1", "text": "25万页是玩笑话", "likes": 200, "isPinned": True, "author": "@Author"},
         {"commentId": "2", "text": "加微信免费领资料", "likes": 999, "author": "Spam"},
         {"commentId": "3", "text": "其实 04:12 的成本数据错了", "likes": 3, "author": "Fact"},
+        {"commentId": "4", "text": "哈哈", "likes": 1, "parentId": "1", "author": "NoiseReply"},
+        {"commentId": "5", "text": "其实错了", "likes": 1, "parentId": "1", "author": "SignalReply"},
     ])
-    assert [c["commentId"] for c in curated] == ["1", "3"]
+    assert [c["commentId"] for c in curated] == ["1", "3", "5"]
+
+
+def test_bilibili_edge_cases_null_top_malformed_page_and_403_subtitle(monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+    import httpx
+    from app.extractors import extract_bilibili
+
+    class _FakeResp:
+        def __init__(self, status_code: int, text: str) -> None:
+            self.status_code = status_code
+            self.text = text
+            self.is_success = 200 <= status_code < 300
+
+        def json(self):
+            import json as _json
+            return _json.loads(self.text)
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str, params=None, headers=None):
+            if "/x/web-interface/view" in url:
+                return _FakeResp(
+                    200,
+                    '{"code":0,"data":{"bvid":"BV1GJ411x7h7","aid":170001,"cid":279786,"title":"Test","pages":[{"page":1,"cid":279786,"duration":60}]}}',
+                )
+            if "/x/web-interface/nav" in url:
+                # Simulates risk-controlled nav returning data: null (must NOT crash!)
+                return _FakeResp(200, '{"code":-412,"data":null}')
+            if "/x/player/wbi/v2" in url:
+                return _FakeResp(
+                    200,
+                    '{"code":0,"data":{"subtitle":{"subtitles":[{"lan":"zh-CN","lan_doc":"中文","subtitle_url":"//aisubtitle.hdslb.com/403.json"}]}}}',
+                )
+            if "aisubtitle.hdslb.com" in url:
+                return _FakeResp(403, "<html><body>403 Forbidden</body></html>")
+            if "/x/v2/reply" in url:
+                # Simulates "top": null with real replies (must NOT drop comments!)
+                return _FakeResp(
+                    200,
+                    '{"code":0,"data":{"top":null,"replies":[{"rpid":999,"like":45,"rcount":1,"ctime":1700000000,"member":{"uname":"Tester"},"content":{"message":"其实 01:02 的参数实测写反了"}}]}}',
+                )
+            return _FakeResp(404, "{}")
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    res = extract_bilibili(
+        "https://www.bilibili.com/video/BV1GJ411x7h7?p=abc",
+        include_comments=True,
+        cancel_event=threading.Event(),
+        progress_cb=lambda _msg: None,
+    )
+    assert res["metadata"]["pageNumber"] == 1
+    assert res["metadata"]["videoId"] == "BV1GJ411x7h7"
+    assert res["transcript"] is None
+    assert res["comments"] is not None
+    assert len(res["comments"]["curatedComments"]) == 1
+    assert res["comments"]["curatedComments"][0]["commentId"] == "999"
 
 
 def test_fastapi_health_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:

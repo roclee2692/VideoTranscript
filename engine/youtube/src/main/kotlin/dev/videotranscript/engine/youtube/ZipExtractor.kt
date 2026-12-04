@@ -28,9 +28,21 @@ internal object ZipExtractor {
                     entry.isDirectory -> destination.mkdirs()
                     entry.isUnixSymlink -> {
                         destination.parentFile?.mkdirs()
-                        if (destination.exists()) destination.delete()
+                        // Delete unconditionally so dangling/broken symlinks do not trigger EEXIST
+                        destination.delete()
                         val linkTarget = zipFile.getInputStream(entry).use { input ->
                             input.readBytes().toString(StandardCharsets.UTF_8)
+                        }
+                        val resolvedTarget = if (File(linkTarget).isAbsolute) {
+                            File(linkTarget)
+                        } else {
+                            File(destination.parentFile, linkTarget)
+                        }
+                        val canonicalTarget = resolvedTarget.canonicalPath
+                        if (!canonicalTarget.startsWith(canonicalRoot) &&
+                            canonicalTarget != targetDirectory.canonicalPath
+                        ) {
+                            throw SecurityException("Blocked zip symlink escaping target dir: ${entry.name} -> $linkTarget")
                         }
                         Os.symlink(linkTarget, destination.absolutePath)
                     }

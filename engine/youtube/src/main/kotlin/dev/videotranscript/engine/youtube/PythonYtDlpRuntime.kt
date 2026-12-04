@@ -52,7 +52,9 @@ class PythonYtDlpRuntime(
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val initLock = Any()
     private val updateLock = Any()
-    private val activeProcesses = Collections.synchronizedMap(HashMap<String, Process>())
+    private val processLock = Any()
+    private val activeProcesses = HashMap<String, Process>()
+    private val cancelledProcessIds = HashSet<String>()
 
     @Volatile
     private var initialized = false
@@ -85,14 +87,24 @@ class PythonYtDlpRuntime(
 
     private fun extractBundledYtDlpIfNeeded() {
         ytdlpDir.mkdirs()
-        if (!ytdlpFile.exists() || ytdlpFile.length() == 0L) {
+        val savedBundled = prefs.getString(KEY_BUNDLED_YTDLP_VERSION, "").orEmpty()
+        val needsRefresh = !ytdlpFile.exists() ||
+            ytdlpFile.length() == 0L ||
+            (!isCustomUpdatedSync() && savedBundled != BUNDLED_YTDLP_VERSION)
+        if (needsRefresh) {
+            val tmpFile = File(ytdlpDir, "yt-dlp.bundled.tmp")
             appContext.resources.openRawResource(R.raw.ytdlp).use { input ->
-                FileOutputStream(ytdlpFile).use { output ->
+                FileOutputStream(tmpFile).use { output ->
                     input.copyTo(output)
                 }
             }
+            if (!tmpFile.renameTo(ytdlpFile)) {
+                tmpFile.copyTo(ytdlpFile, overwrite = true)
+                tmpFile.delete()
+            }
             prefs.edit()
                 .putString(KEY_YTDLP_VERSION, BUNDLED_YTDLP_VERSION)
+                .putString(KEY_BUNDLED_YTDLP_VERSION, BUNDLED_YTDLP_VERSION)
                 .putBoolean(KEY_IS_CUSTOM_UPDATED, false)
                 .apply()
         }
@@ -121,29 +133,38 @@ class PythonYtDlpRuntime(
         }
 
     /**
-     * Atomically replaces yt-dlp with [stagedBinary], smoke-tests `--version`,
-     * and rolls back to the previous binary if anything fails.
+     * Smoke-tests [stagedBinary] with a bounded timeout FIRST without disturbing the live binary,
+     * then atomically swaps it into place via same-directory `renameTo`, rolling back cleanly on failure.
      */
     override suspend fun atomicReplaceYtDlp(stagedBinary: File, newVersionTag: String): String =
         withContext(Dispatchers.IO) {
             ensureInitialized()
+            val probe = withTimeout(15_000L) {
+                executeWithBinary(stagedBinary, listOf("--version"))
+            }
+            if (probe.exitCode != 0 || probe.stdout.isBlank()) {
+                throw IllegalStateException("Smoke test failed: exit=${probe.exitCode} err=${probe.stderr}")
+            }
+            val reportedVersion = probe.stdout.trim().lines().firstOrNull()?.trim()
+                ?.takeIf { it.isNotBlank() } ?: newVersionTag
+
             synchronized(updateLock) {
                 val backupFile = File(ytdlpDir, "yt-dlp.bak")
+                val candidateFile = File(ytdlpDir, "yt-dlp.new")
                 if (backupFile.exists()) backupFile.delete()
+                if (candidateFile.exists()) candidateFile.delete()
 
                 val hadPrevious = ytdlpFile.exists()
-                if (hadPrevious && !ytdlpFile.renameTo(backupFile)) {
+                if (hadPrevious) {
                     ytdlpFile.copyTo(backupFile, overwrite = true)
                 }
 
                 try {
-                    stagedBinary.copyTo(ytdlpFile, overwrite = true)
-                    val probe = executeWithBinaryBlocking(ytdlpFile, listOf("--version"))
-                    if (probe.exitCode != 0 || probe.stdout.isBlank()) {
-                        throw IllegalStateException("Smoke test failed: exit=${probe.exitCode} err=${probe.stderr}")
+                    stagedBinary.copyTo(candidateFile, overwrite = true)
+                    if (!candidateFile.renameTo(ytdlpFile)) {
+                        candidateFile.copyTo(ytdlpFile, overwrite = true)
+                        candidateFile.delete()
                     }
-                    val reportedVersion = probe.stdout.trim().lines().firstOrNull()?.trim()
-                        ?.takeIf { it.isNotBlank() } ?: newVersionTag
                     if (backupFile.exists()) backupFile.delete()
                     prefs.edit()
                         .putString(KEY_YTDLP_VERSION, reportedVersion)
@@ -152,10 +173,13 @@ class PythonYtDlpRuntime(
                         .apply()
                     reportedVersion
                 } catch (e: Throwable) {
+                    candidateFile.delete()
                     // Roll back cleanly to preserved previous version
                     if (hadPrevious && backupFile.exists()) {
-                        if (ytdlpFile.exists()) ytdlpFile.delete()
-                        backupFile.renameTo(ytdlpFile)
+                        if (!backupFile.renameTo(ytdlpFile)) {
+                            runCatching { backupFile.copyTo(ytdlpFile, overwrite = true) }
+                            backupFile.delete()
+                        }
                     } else {
                         extractBundledYtDlpIfNeeded()
                     }
@@ -175,6 +199,10 @@ class PythonYtDlpRuntime(
             } catch (ce: CancellationException) {
                 killProcessById(processId)
                 throw ce
+            } finally {
+                synchronized(processLock) {
+                    cancelledProcessIds.remove(processId)
+                }
             }
         }
 
@@ -211,7 +239,20 @@ class PythonYtDlpRuntime(
         env["LC_ALL"] = "C.UTF-8"
 
         val process = pb.start()
-        if (processId != null) activeProcesses[processId] = process
+        if (processId != null) {
+            val alreadyCancelled = synchronized(processLock) {
+                if (cancelledProcessIds.contains(processId)) {
+                    true
+                } else {
+                    activeProcesses[processId] = process
+                    false
+                }
+            }
+            if (alreadyCancelled) {
+                destroyProcessTree(process)
+                throw CancellationException("yt-dlp process cancelled before start")
+            }
+        }
 
         val stdoutBuf = StringBuilder()
         val stderrBuf = StringBuilder()
@@ -246,12 +287,20 @@ class PythonYtDlpRuntime(
             Thread.currentThread().interrupt()
             throw CancellationException("yt-dlp process interrupted", ie)
         } finally {
-            if (processId != null) activeProcesses.remove(processId)
+            if (processId != null) {
+                synchronized(processLock) {
+                    activeProcesses.remove(processId)
+                }
+            }
         }
     }
 
     private fun killProcessById(processId: String) {
-        activeProcesses.remove(processId)?.let { destroyProcessTree(it) }
+        val proc = synchronized(processLock) {
+            cancelledProcessIds.add(processId)
+            activeProcesses.remove(processId)
+        }
+        proc?.let { destroyProcessTree(it) }
     }
 
     private fun destroyProcessTree(process: Process) {
@@ -298,6 +347,7 @@ class PythonYtDlpRuntime(
         private const val PREFS_NAME = "vt_engine_state"
         private const val KEY_PYTHON_STAMP = "python_stamp"
         private const val KEY_YTDLP_VERSION = "ytdlp_version"
+        private const val KEY_BUNDLED_YTDLP_VERSION = "ytdlp_bundled_version"
         private const val KEY_IS_CUSTOM_UPDATED = "ytdlp_custom_updated"
         private const val KEY_LAST_UPDATED_MS = "ytdlp_last_updated_ms"
     }

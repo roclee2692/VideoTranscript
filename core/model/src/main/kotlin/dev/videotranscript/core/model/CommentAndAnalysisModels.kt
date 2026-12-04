@@ -346,6 +346,8 @@ data class VideoQaTurn(
     val citedTimestamps: List<String> = emptyList(),
     val modelUsed: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
 )
 
 @Serializable

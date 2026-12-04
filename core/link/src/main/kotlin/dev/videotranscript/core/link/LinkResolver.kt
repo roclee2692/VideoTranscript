@@ -117,13 +117,22 @@ class LinkResolver(
             throw unrecognized(rawInput, "Empty input")
         }
 
-        // 1. Try extracting URLs embedded in share text (including Chinese copy glued to URLs)
+        // 1. Try extracting URLs embedded in share text (including Chinese copy glued to URLs).
+        // Skip non-video platform URLs (e.g. channel/space links) before failing so later video URLs succeed.
         val candidates = extractUrlCandidates(trimmed)
+        var firstNetworkError: SubtitleExtractionException? = null
         for (candidate in candidates) {
             val httpUrl = normalizeScheme(candidate).toHttpUrlOrNull() ?: continue
             val host = httpUrl.host.lowercase()
             if (isBilibiliShortHost(host) || isBilibiliHost(host) || isYouTubeHost(host)) {
-                return resolveUrl(httpUrl, trimmed)
+                try {
+                    return resolveUrl(httpUrl, trimmed)
+                } catch (e: SubtitleExtractionException) {
+                    if (e.errorType == SubtitleErrorType.UNRECOGNIZED_LINK) {
+                        continue
+                    }
+                    if (firstNetworkError == null) firstNetworkError = e
+                }
             }
         }
 
@@ -132,12 +141,16 @@ class LinkResolver(
             return direct.copy(rawInput = trimmed)
         }
 
+        if (firstNetworkError != null) throw firstNetworkError
         throw unrecognized(trimmed, "No supported Bilibili or YouTube URL/ID found in input")
     }
 
     private suspend fun resolveUrl(initialUrl: HttpUrl, rawInput: String): ResolvedVideoLink {
         var currentUrl = initialUrl
         val chain = mutableListOf(initialUrl.toString())
+
+        // Fast-path: short links carrying explicit BV/AV IDs (e.g. b23.tv/BV1xx411c7mD) need no network hop
+        tryParseCanonical(currentUrl, rawInput, chain)?.let { return it }
 
         // Follow real HTTP redirects hop-by-hop ONLY while on short/redirect hosts.
         // Crucially, do NOT replace bili2233.cn with b23.tv and do NOT keep fetching www.bilibili.com HTML
@@ -228,7 +241,7 @@ class LinkResolver(
                 )
             }
             AV_EXACT_REGEX.matchEntire(segment)?.let { match ->
-                val aid = match.groupValues[1].toLongOrNull() ?: return@let
+                val aid = match.groupValues[1].toLongOrNull()?.takeIf { it > 0L } ?: return@let
                 val avId = "av$aid"
                 return ResolvedVideoLink(
                     platform = VideoPlatform.BILIBILI,
@@ -256,7 +269,7 @@ class LinkResolver(
                 )
             }
         }
-        url.queryParameter("aid")?.toLongOrNull()?.let { aid ->
+        url.queryParameter("aid")?.toLongOrNull()?.takeIf { it > 0L }?.let { aid ->
             val avId = "av$aid"
             return ResolvedVideoLink(
                 platform = VideoPlatform.BILIBILI,
@@ -311,7 +324,7 @@ class LinkResolver(
             )
         }
         AV_INLINE_REGEX.find(text)?.let { match ->
-            val aid = match.groupValues[1].toLongOrNull() ?: return@let
+            val aid = match.groupValues[1].toLongOrNull()?.takeIf { it > 0L } ?: return@let
             val avId = "av$aid"
             val p = PAGE_PARAM_REGEX.find(text)?.groupValues?.get(1)?.toIntOrNull()?.takeIf { it > 0 } ?: 1
             return ResolvedVideoLink(
@@ -344,7 +357,7 @@ class LinkResolver(
     }
 
     private fun trimTrailingPunctuation(raw: String): String =
-        raw.trimEnd('.', ',', ';', ':', ')', ']', '}', '"', '\'', '>', '。', '，', '！', '？', '】', '」')
+        raw.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '}', '"', '\'', '>', '。', '，', '！', '？', '】', '」')
 
     private fun normalizeScheme(candidate: String): String =
         if (candidate.startsWith("http://", ignoreCase = true) ||
@@ -397,7 +410,7 @@ class LinkResolver(
         private val BV_EXACT_REGEX = Regex("^BV[0-9A-Za-z]{10}$")
         private val AV_EXACT_REGEX = Regex("^[aA][vV](\\d+)$")
         private val BV_INLINE_REGEX = Regex("(?<![A-Za-z0-9])BV[0-9A-Za-z]{10}(?![A-Za-z0-9])")
-        private val AV_INLINE_REGEX = Regex("(?<![A-Za-z0-9])[aA][vV](\\d+)(?![0-9])")
+        private val AV_INLINE_REGEX = Regex("(?<![A-Za-z0-9])[aA][vV](\\d+)(?![A-Za-z0-9])")
         private val PAGE_PARAM_REGEX = Regex("[?&]p=(\\d+)")
         private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
     }

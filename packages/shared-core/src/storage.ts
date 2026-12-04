@@ -164,16 +164,72 @@ export async function importTransferBundle(db: VideoTranscriptDexieDB, rawJson: 
   const normalizedRecords = parsed.records.map((r) => normalizeImportedRecord(r));
   await db.transaction("rw", db.collections, db.tags, db.records, async () => {
     if (Array.isArray(parsed.collections)) {
-      await db.collections.bulkPut(parsed.collections);
+      for (const c of parsed.collections) {
+        if (!c?.id || !c?.name) continue;
+        await db.collections.put(c);
+      }
     }
     if (Array.isArray(parsed.tags)) {
       for (const t of parsed.tags) {
         if (!t?.name) continue;
         const exists = await db.tags.where("name").equalsIgnoreCase(t.name).first();
-        if (!exists) await db.tags.put(t);
+        if (!exists) {
+          await db.tags.put({
+            id: t.id || `tag_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+            name: t.name.trim(),
+            createdAtMs: Number(t.createdAtMs) > 0 ? Number(t.createdAtMs) : Date.now(),
+          });
+        }
       }
     }
-    await db.records.bulkPut(normalizedRecords);
+    for (const incoming of normalizedRecords) {
+      const existing =
+        (await db.records.get(incoming.recordId)) ??
+        (await db.records.where("videoKey").equals(incoming.videoKey).first());
+      if (!existing) {
+        await db.records.put(incoming);
+        continue;
+      }
+      const isFavorite = existing.isFavorite || incoming.isFavorite;
+      const isWatchLater = existing.isWatchLater || incoming.isWatchLater;
+      const isLocked = existing.isLocked || incoming.isLocked;
+      const mergedStatus = deriveRecordStatus(
+        isFavorite,
+        isWatchLater,
+        isLocked,
+        incoming.recordStatus === "PROCESSED" || existing.recordStatus === "PROCESSED" ? "PROCESSED" : "NORMAL",
+      );
+      const mergedCollections = Array.from(new Set([...existing.collectionIds, ...incoming.collectionIds]));
+      const mergedTags = Array.from(new Set([...existing.tagNames, ...incoming.tagNames]));
+      const hasIncomingTranscript = Boolean(incoming.transcript?.cleanText?.trim() || incoming.transcript?.cues?.length);
+      const hasIncomingComments = Boolean(incoming.comments?.curatedComments?.length || incoming.comments?.rawComments?.length);
+      const hasIncomingAnalysis = Boolean(incoming.analysis?.content?.trim());
+
+      await db.records.put({
+        ...existing,
+        recordId: existing.recordId,
+        videoKey: existing.videoKey,
+        metadata: {
+          ...existing.metadata,
+          ...incoming.metadata,
+          title: incoming.metadata.title && incoming.metadata.title !== "未命名视频" ? incoming.metadata.title : existing.metadata.title,
+          canonicalUrl: incoming.metadata.canonicalUrl || existing.metadata.canonicalUrl,
+          thumbnailUrl: incoming.metadata.thumbnailUrl || existing.metadata.thumbnailUrl,
+        },
+        recordStatus: mergedStatus,
+        isFavorite,
+        isWatchLater,
+        isLocked,
+        collectionIds: mergedCollections,
+        tagNames: mergedTags,
+        createdAtMs: Math.min(existing.createdAtMs || incoming.createdAtMs, incoming.createdAtMs || existing.createdAtMs),
+        updatedAtMs: Math.max(existing.updatedAtMs || 0, incoming.updatedAtMs || 0),
+        lastUsedAtMs: Math.max(existing.lastUsedAtMs || 0, incoming.lastUsedAtMs || 0),
+        transcript: hasIncomingTranscript ? incoming.transcript : existing.transcript,
+        comments: hasIncomingComments ? incoming.comments : existing.comments,
+        analysis: hasIncomingAnalysis ? incoming.analysis : existing.analysis,
+      });
+    }
   });
   return normalizedRecords.length;
 }

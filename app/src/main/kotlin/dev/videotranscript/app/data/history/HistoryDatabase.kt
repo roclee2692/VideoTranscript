@@ -14,6 +14,7 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Transaction
+import androidx.room.Upsert
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
@@ -156,7 +157,7 @@ interface TranscriptHistoryDao {
     )
     suspend fun searchMatchingTaskIds(ftsQuery: String, likeQuery: String): List<String>
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: TranscriptHistoryEntity)
 
     @Query("UPDATE transcript_history SET lastUsedAtMs = :ts WHERE taskId = :taskId")
@@ -187,7 +188,20 @@ interface TranscriptHistoryDao {
     suspend fun deleteByTaskIds(taskIds: List<String>)
 
     @Query("DELETE FROM transcript_history")
-    suspend fun clearAll()
+    suspend fun clearHistoryRows()
+
+    @Query("DELETE FROM video_collection_cross_ref")
+    suspend fun clearAllCollectionRefs()
+
+    @Query("DELETE FROM video_tag_cross_ref")
+    suspend fun clearAllTagRefs()
+
+    @Transaction
+    suspend fun clearAll() {
+        clearAllCollectionRefs()
+        clearAllTagRefs()
+        clearHistoryRows()
+    }
 
     // Collections & Tags
     @Query("SELECT * FROM library_collections ORDER BY createdAtMs ASC")
@@ -504,6 +518,15 @@ abstract class HistoryDatabase : RoomDatabase() {
             "videotranscript_history.db",
         )
             .addMigrations(MIGRATION_2_3, MIGRATION_3_4)
+            .addCallback(
+                object : RoomDatabase.Callback() {
+                    override fun onOpen(db: SupportSQLiteDatabase) {
+                        super.onOpen(db)
+                        // Ensure SQLite DELETE triggers fire reliably even if any REPLACE occurs, keeping FTS4 consistent
+                        runCatching { db.execSQL("PRAGMA recursive_triggers = ON") }
+                    }
+                },
+            )
             .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
             .build()
     }

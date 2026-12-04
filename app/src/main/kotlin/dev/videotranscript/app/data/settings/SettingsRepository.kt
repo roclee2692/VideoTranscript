@@ -2,9 +2,11 @@ package dev.videotranscript.app.data.settings
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
@@ -23,15 +25,24 @@ import dev.videotranscript.core.model.ThemeMode
 import dev.videotranscript.core.model.UserSettings
 import dev.videotranscript.core.model.WorkMode
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import java.io.IOException
 import java.time.LocalDate
 
-private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "vt_user_settings")
+private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "vt_user_settings",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() },
+)
 
 class SettingsRepository(private val context: Context) {
 
-    val settingsFlow: Flow<UserSettings> = context.settingsDataStore.data.map { prefs ->
+    private val safePreferencesFlow: Flow<Preferences> = context.settingsDataStore.data.catch { e ->
+        if (e is IOException) emit(emptyPreferences()) else throw e
+    }
+
+    val settingsFlow: Flow<UserSettings> = safePreferencesFlow.map { prefs ->
         val preset = LlmProviderPreset.fromId(prefs[KEY_LLM_PRESET])
         UserSettings(
             workMode = WorkMode.fromId(prefs[KEY_WORK_MODE]),
@@ -72,7 +83,7 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    val usageStatsFlow: Flow<LlmUsageStats> = context.settingsDataStore.data.map { prefs ->
+    val usageStatsFlow: Flow<LlmUsageStats> = safePreferencesFlow.map { prefs ->
         val today = LocalDate.now().toString()
         val storedDate = prefs[KEY_USAGE_DATE] ?: today
         val sameDay = storedDate == today

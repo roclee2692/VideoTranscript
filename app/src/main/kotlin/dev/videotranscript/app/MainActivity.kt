@@ -42,6 +42,8 @@ import dev.videotranscript.app.ui.screens.LibraryScreen
 import dev.videotranscript.app.ui.screens.SettingsScreen
 import dev.videotranscript.app.ui.screens.TranscriptScreen
 import dev.videotranscript.app.ui.theme.VideoTranscriptTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 private object Routes {
     const val HOME = "home"
@@ -60,7 +62,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        handleIntent(intent)
+        if (savedInstanceState == null) {
+            handleIntent(intent)
+        }
 
         setContent {
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -83,12 +87,16 @@ class MainActivity : ComponentActivity() {
         val data = intent?.data
         if (data != null && data.scheme == "videotranscript" && data.host == "oauth" && data.path?.startsWith("/openrouter") == true) {
             val code = data.getQueryParameter("code").orEmpty()
+            setIntent(Intent())
             if (code.isNotBlank()) {
                 viewModel.handleOpenRouterOAuthCallback(code)
             }
             return
         }
-        ShareReceiver.parseIntent(intent)?.let { viewModel.handleIncomingShare(it) }
+        ShareReceiver.parseIntent(intent)?.let {
+            setIntent(Intent())
+            viewModel.handleIncomingShare(it)
+        }
     }
 }
 
@@ -102,6 +110,7 @@ private fun VideoTranscriptRoot(viewModel: MainViewModel) {
     val context = LocalContext.current
 
     LaunchedEffect(Unit) {
+        var snackbarJob: Job? = null
         viewModel.events.collect { event ->
             when (event) {
                 UiEvent.OpenHomeScreen -> {
@@ -119,18 +128,24 @@ private fun VideoTranscriptRoot(viewModel: MainViewModel) {
                     navigateTab(navController, Routes.SETTINGS)
                 }
                 is UiEvent.ShowMessage -> {
-                    snackbarHostState.showSnackbar(event.message)
+                    snackbarJob?.cancel()
+                    snackbarJob = launch {
+                        snackbarHostState.showSnackbar(event.message)
+                    }
                 }
                 is UiEvent.ShowUndoDelete -> {
-                    val result = snackbarHostState.showSnackbar(
-                        message = event.message,
-                        actionLabel = "撤销",
-                        duration = SnackbarDuration.Long,
-                    )
-                    if (result == SnackbarResult.ActionPerformed) {
-                        viewModel.undoLastDelete()
-                    } else {
-                        viewModel.commitPendingDeleteIfNotUndone()
+                    snackbarJob?.cancel()
+                    snackbarJob = launch {
+                        val result = snackbarHostState.showSnackbar(
+                            message = event.message,
+                            actionLabel = "撤销",
+                            duration = SnackbarDuration.Long,
+                        )
+                        if (result == SnackbarResult.ActionPerformed) {
+                            viewModel.undoLastDelete(event.taskId)
+                        } else {
+                            viewModel.commitPendingDeleteIfNotUndone(event.taskId)
+                        }
                     }
                 }
             }
@@ -208,6 +223,7 @@ private fun VideoTranscriptRoot(viewModel: MainViewModel) {
                     onBatchFavorite = viewModel::batchSetFavorite,
                     onBatchWatchLater = viewModel::batchSetWatchLater,
                     onCreateCollection = viewModel::createCollection,
+                    onCreateCollectionAndAssign = viewModel::createCollectionAndAssign,
                     onDeleteCollectionKeepVideos = viewModel::deleteCollectionKeepVideos,
                     onAddTasksToCollection = viewModel::addTasksToCollection,
                     onAddTagsToTasks = viewModel::addTagsToTasks,

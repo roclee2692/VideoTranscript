@@ -127,8 +127,20 @@ fun BilibiliWebLoginDialog(
         }
     }
 
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
     DisposableEffect(Unit) {
         onDispose {
+            runCatching {
+                webViewRef?.apply {
+                    stopLoading()
+                    loadUrl("about:blank")
+                    clearHistory()
+                    removeAllViews()
+                    destroy()
+                }
+                webViewRef = null
+            }
             if (!capturedOnce) {
                 runCatching {
                     CookieManager.getInstance().removeAllCookies(null)
@@ -204,6 +216,7 @@ fun BilibiliWebLoginDialog(
                         factory = { ctx ->
                             CookieManager.getInstance().setAcceptCookie(true)
                             WebView(ctx).apply {
+                                webViewRef = this
                                 CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                                 settings.javaScriptEnabled = true
                                 settings.domStorageEnabled = true
@@ -416,22 +429,26 @@ private fun savePureWhiteQrToGallery(context: Context, loginUrl: String): Boolea
         mapOf(EncodeHintType.MARGIN to 4),
     )
     val bitmap = Bitmap.createBitmap(sizePx, sizePx, Bitmap.Config.ARGB_8888)
-    for (y in 0 until sizePx) {
-        for (x in 0 until sizePx) {
-            bitmap.setPixel(x, y, if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE)
+    try {
+        for (y in 0 until sizePx) {
+            for (x in 0 until sizePx) {
+                bitmap.setPixel(x, y, if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE)
+            }
         }
-    }
-    val values = ContentValues().apply {
-        put(MediaStore.Images.Media.DISPLAY_NAME, "VideoTranscript_BiliQR_${System.currentTimeMillis()}.png")
-        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/VideoTranscript")
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, "VideoTranscript_BiliQR_${System.currentTimeMillis()}.png")
+            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/VideoTranscript")
+            }
         }
+        val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return@runCatching false
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+        } ?: return@runCatching false
+        true
+    } finally {
+        if (!bitmap.isRecycled) bitmap.recycle()
     }
-    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-        ?: return@runCatching false
-    context.contentResolver.openOutputStream(uri)?.use { out ->
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-    } ?: return@runCatching false
-    true
 }.getOrDefault(false)

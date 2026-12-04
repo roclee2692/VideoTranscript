@@ -39,7 +39,7 @@ export function composeSingleVideoMaterial(
   } = {},
 ): string {
   const tpl = getTemplateById(options.templateId);
-  const prompt = (options.customPrompt ?? tpl.prompt).trim();
+  const prompt = (options.customPrompt?.trim() || tpl.prompt).trim();
   const lines: string[] = [];
 
   if (options.includePrompt !== false && prompt) {
@@ -179,7 +179,7 @@ export function splitIntoChunks(fullText: string, maxChars = 24_000): string[] {
       continue;
     }
     if (buf && buf.length + line.length + 1 > bodyBudget) {
-      chunks.push(buf.trimEnd());
+      if (buf.trim()) chunks.push(buf.trimEnd());
       buf = "";
     }
     buf += line + "\n";

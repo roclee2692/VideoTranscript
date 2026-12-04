@@ -281,6 +281,10 @@ fun TranscriptScreen(
         mutableIntStateOf(0)
     }
 
+    LaunchedEffect(transcript.taskId, transcript.languageCode, showRawMode) {
+        listState.scrollToItem(0)
+    }
+
     LaunchedEffect(activeSourceText) {
         paragraphs = withContext(Dispatchers.Default) {
             splitIntoRenderBlocks(activeSourceText)
@@ -294,16 +298,14 @@ fun TranscriptScreen(
             activeMatchCursor = 0
         } else {
             val (total, blocks) = withContext(Dispatchers.Default) {
-                val q = searchQuery.lowercase()
                 var count = 0
                 val hitBlocks = mutableListOf<Int>()
                 paragraphs.forEachIndexed { blockIdx, block ->
-                    val lower = block.lowercase()
-                    var idx = lower.indexOf(q)
+                    var idx = block.indexOf(searchQuery, startIndex = 0, ignoreCase = true)
                     if (idx >= 0) hitBlocks.add(blockIdx)
                     while (idx >= 0) {
                         count++
-                        idx = lower.indexOf(q, idx + q.length)
+                        idx = block.indexOf(searchQuery, startIndex = idx + searchQuery.length.coerceAtLeast(1), ignoreCase = true)
                     }
                 }
                 count to hitBlocks
@@ -369,10 +371,16 @@ fun TranscriptScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val displayedTracks = if (transcript.savedTracks.isNotEmpty()) {
-                        transcript.savedTracks.map { it.languageCode to "${it.languageName}(${it.origin.labelZh})" }
-                    } else {
-                        transcript.availableTracks.map { it.languageCode to it.languageName }
+                    val savedLower = transcript.savedTracks.map { it.languageCode.lowercase() }.toSet()
+                    val displayedTracks = buildList {
+                        transcript.savedTracks.forEach {
+                            add(it.languageCode to "${it.languageName}(${it.origin.labelZh})")
+                        }
+                        transcript.availableTracks.forEach { avail ->
+                            if (avail.languageCode.lowercase() !in savedLower) {
+                                add(avail.languageCode to "${avail.languageName}(可切)")
+                            }
+                        }
                     }
                     displayedTracks.forEach { (code, label) ->
                         FilterChip(
@@ -499,12 +507,12 @@ fun TranscriptScreen(
                             if (searchQuery.isBlank()) {
                                 buildAnnotatedString { append(block) }
                             } else {
-                                val lower = block.lowercase()
-                                val q = searchQuery.lowercase()
                                 buildAnnotatedString {
                                     append(block)
-                                    var idx = lower.indexOf(q)
-                                    while (idx >= 0) {
+                                    val step = searchQuery.length.coerceAtLeast(1)
+                                    var idx = block.indexOf(searchQuery, startIndex = 0, ignoreCase = true)
+                                    while (idx >= 0 && idx < block.length) {
+                                        val end = (idx + step).coerceAtMost(block.length)
                                         addStyle(
                                             style = SpanStyle(
                                                 background = highlightColor,
@@ -512,9 +520,9 @@ fun TranscriptScreen(
                                                 fontWeight = FontWeight.SemiBold,
                                             ),
                                             start = idx,
-                                            end = idx + q.length,
+                                            end = end,
                                         )
-                                        idx = lower.indexOf(q, idx + q.length)
+                                        idx = block.indexOf(searchQuery, startIndex = end, ignoreCase = true)
                                     }
                                 }
                             }

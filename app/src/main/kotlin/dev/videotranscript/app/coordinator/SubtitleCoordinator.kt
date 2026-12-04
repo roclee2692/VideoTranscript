@@ -321,18 +321,48 @@ class SubtitleCoordinator(
             )
         }
 
+        val canonicalVideoId = transcriptResult?.videoId?.takeIf { it.isNotBlank() } ?: resolvedLink.videoId
+        val canonicalPage = transcriptResult?.pageNumber ?: resolvedLink.pageNumber
+        val canonicalVideoKey = HistoryRepository.buildVideoKey(resolvedLink.platform, canonicalVideoId, canonicalPage)
+
+        // Reconcile comments cache & library badge AFTER both subDeferred and commentDeferred finish:
+        // 1) Fixes Bilibili av -> BV canonical videoKey split (av170001 comments now also cached under BV key)
+        // 2) Fixes concurrent race where comments finished before transcript_history row was inserted
+        val resolvedComments = commentCollection
+            ?: analysisRepository?.loadComments(canonicalVideoKey)
+            ?: if (canonicalVideoKey != videoKey) analysisRepository?.loadComments(videoKey) else null
+        if (resolvedComments != null &&
+            (resolvedComments.curatedComments.isNotEmpty() || resolvedComments.rawComments.isNotEmpty())
+        ) {
+            val normalizedComments = if (resolvedComments.videoId != canonicalVideoId) {
+                resolvedComments.copy(videoId = canonicalVideoId)
+            } else {
+                resolvedComments
+            }
+            if (canonicalVideoKey != videoKey || commentCollection != null) {
+                runCatching { analysisRepository?.saveComments(canonicalVideoKey, normalizedComments) }
+            }
+            runCatching {
+                historyRepository.syncCommentsBadge(
+                    canonicalVideoKey,
+                    true,
+                    normalizedComments.rawFetchedCount.coerceAtLeast(normalizedComments.rawComments.size),
+                )
+            }
+        }
+
         val ctx = VideoContext(
             platform = resolvedLink.platform,
-            videoId = transcriptResult?.videoId ?: resolvedLink.videoId,
-            pageNumber = transcriptResult?.pageNumber ?: resolvedLink.pageNumber,
+            videoId = canonicalVideoId,
+            pageNumber = canonicalPage,
             canonicalUrl = transcriptResult?.canonicalUrl ?: resolvedLink.canonicalUrl,
-            title = transcriptResult?.title?.takeIf { it.isNotBlank() } ?: resolvedLink.videoId,
+            title = transcriptResult?.title?.takeIf { it.isNotBlank() } ?: canonicalVideoId,
             description = transcriptResult?.description.orEmpty(),
             author = transcriptResult?.author.orEmpty(),
             tags = transcriptResult?.tags.orEmpty(),
             videoDurationMs = transcriptResult?.videoDurationMs,
             transcript = transcriptResult,
-            comments = commentCollection ?: analysisRepository?.loadComments(videoKey),
+            comments = resolvedComments,
             viewingPurpose = viewingPurpose.trim(),
         )
         return CombinedExtractionOutcome(videoContext = ctx, subtitleError = subtitleErr)

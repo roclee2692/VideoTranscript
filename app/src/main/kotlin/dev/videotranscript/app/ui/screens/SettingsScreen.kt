@@ -292,7 +292,9 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 customMaxCount.toIntOrNull()?.let { n ->
-                                    onUpdateAutoCleanupPolicy(policy.copy(maxNormalRecords = n.coerceIn(1, 5000)))
+                                    val clamped = n.coerceIn(1, 5000)
+                                    customMaxCount = clamped.toString()
+                                    onUpdateAutoCleanupPolicy(policy.copy(maxNormalRecords = clamped))
                                 }
                             },
                             enabled = customMaxCount.toIntOrNull() != null && customMaxCount.toIntOrNull() != policy.maxNormalRecords,
@@ -323,7 +325,9 @@ fun SettingsScreen(
                         Button(
                             onClick = {
                                 customMaxDays.toIntOrNull()?.let { d ->
-                                    onUpdateAutoCleanupPolicy(policy.copy(maxAgeDays = d.coerceIn(1, 3650)))
+                                    val clamped = d.coerceIn(1, 3650)
+                                    customMaxDays = clamped.toString()
+                                    onUpdateAutoCleanupPolicy(policy.copy(maxAgeDays = clamped))
                                 }
                             },
                             enabled = customMaxDays.toIntOrNull() != null && customMaxDays.toIntOrNull() != policy.maxAgeDays,
@@ -563,7 +567,13 @@ fun SettingsScreen(
                         modifier = Modifier.weight(1f),
                     )
                     Button(
-                        onClick = { dailyLimitDraft.toIntOrNull()?.let(onDailyLimitChange) },
+                        onClick = {
+                            dailyLimitDraft.toIntOrNull()?.let { lim ->
+                                val clamped = lim.coerceIn(1, 1000)
+                                dailyLimitDraft = clamped.toString()
+                                onDailyLimitChange(clamped)
+                            }
+                        },
                         enabled = dailyLimitDraft.toIntOrNull() != null &&
                             dailyLimitDraft.toIntOrNull() != settings.llmDailyRequestLimit,
                     ) { Text("保存") }

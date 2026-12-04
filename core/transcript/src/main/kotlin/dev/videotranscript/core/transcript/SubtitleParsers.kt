@@ -142,7 +142,7 @@ object SubtitleParsers {
     }
 
     fun parseSrt(raw: String): List<SubtitleCue> {
-        val blocks = raw.replace("\r\n", "\n").replace('\r', '\n').split(Regex("\n{2,}"))
+        val blocks = raw.replace("\r\n", "\n").replace('\r', '\n').split(Regex("\n[ \t]*\n+"))
         val cues = mutableListOf<SubtitleCue>()
         for (block in blocks) {
             val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
@@ -168,21 +168,25 @@ object SubtitleParsers {
         val textMatches = XML_TEXT_REGEX.findAll(raw).toList()
         if (textMatches.isNotEmpty()) {
             for (m in textMatches) {
-                val startMs = ((m.groupValues[1].toDoubleOrNull() ?: 0.0) * 1000.0).roundToLong()
-                val durMs = ((m.groupValues[2].toDoubleOrNull() ?: 0.0) * 1000.0).roundToLong()
-                val text = stripInlineTags(m.groupValues[3]).replace('\n', ' ').trim()
+                val attrs = m.groupValues[1]
+                val startSec = ATTR_START_REGEX.find(attrs)?.groupValues?.get(1)?.toDoubleOrNull() ?: continue
+                val durSec = ATTR_DUR_REGEX.find(attrs)?.groupValues?.get(1)?.toDoubleOrNull() ?: 0.0
+                val startMs = (startSec * 1000.0).roundToLong().coerceAtLeast(0L)
+                val durMs = (durSec * 1000.0).roundToLong().coerceAtLeast(0L)
+                val text = stripInlineTags(m.groupValues[2]).replace('\n', ' ').trim()
                 if (text.isNotEmpty()) {
                     cues.add(SubtitleCue(startMs, startMs + durMs, text))
                 }
             }
-            return cues
+            if (cues.isNotEmpty()) return cues
         }
 
-        // SRV3 <p t="..." d="...">...</p> format
+        // SRV3 <p t="..." d="...">...</p> format (ignoring <pen> header tags and self-closing <p .../>)
         for (m in XML_SRV3_P_REGEX.findAll(raw)) {
-            val startMs = m.groupValues[1].toLongOrNull() ?: 0L
-            val durMs = m.groupValues[2].toLongOrNull() ?: 0L
-            val inner = stripInlineTags(m.groupValues[3]).replace('\n', ' ').trim()
+            val attrs = m.groupValues[1]
+            val startMs = ATTR_T_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: continue
+            val durMs = ATTR_D_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
+            val inner = stripInlineTags(m.groupValues[2]).replace('\n', ' ').trim()
             if (inner.isNotEmpty()) {
                 cues.add(SubtitleCue(startMs, startMs + durMs, inner))
             }
@@ -203,25 +207,27 @@ object SubtitleParsers {
         return decodeHtmlEntities(noTags)
     }
 
-    internal fun decodeHtmlEntities(input: String): String {
-        var s = input
-            .replace("&amp;", "&")
-            .replace("&lt;", "<")
-            .replace("&gt;", ">")
-            .replace("&quot;", "\"")
-            .replace("&#39;", "'")
-            .replace("&apos;", "'")
-            .replace("&nbsp;", " ")
-        s = NUMERIC_ENTITY_REGEX.replace(s) { m ->
-            val code = m.groupValues[1].toIntOrNull()
-            if (code != null && code in 1..0x10FFFF) String(Character.toChars(code)) else m.value
+    internal fun decodeHtmlEntities(input: String): String =
+        HTML_ENTITY_REGEX.replace(input) { m ->
+            when (val ent = m.groupValues[1]) {
+                "amp" -> "&"
+                "lt" -> "<"
+                "gt" -> ">"
+                "quot" -> "\""
+                "apos" -> "'"
+                "nbsp" -> " "
+                else -> {
+                    val code = if (ent.startsWith("#x", ignoreCase = true)) {
+                        ent.substring(2).toIntOrNull(16)
+                    } else if (ent.startsWith("#")) {
+                        ent.substring(1).toIntOrNull(10)
+                    } else {
+                        null
+                    }
+                    if (code != null && code in 1..0x10FFFF) String(Character.toChars(code)) else m.value
+                }
+            }
         }
-        s = HEX_ENTITY_REGEX.replace(s) { m ->
-            val code = m.groupValues[1].toIntOrNull(16)
-            if (code != null && code in 1..0x10FFFF) String(Character.toChars(code)) else m.value
-        }
-        return s
-    }
 
     private fun parseTimestampMs(ts: String): Long {
         val normalized = ts.trim().replace(',', '.')
@@ -243,20 +249,23 @@ object SubtitleParsers {
     }
 
     private val VTT_TIME_LINE_REGEX = Regex(
-        "((?:\\d{2}:)?\\d{2}:\\d{2}[.,]\\d{3})\\s*-->\\s*((?:\\d{2}:)?\\d{2}:\\d{2}[.,]\\d{3})",
+        "((?:\\d+:)?\\d{2}:\\d{2}[.,]\\d{1,3})\\s*-->\\s*((?:\\d+:)?\\d{2}:\\d{2}[.,]\\d{1,3})",
     )
     private val SRT_TIME_LINE_REGEX = Regex(
-        "(\\d{1,2}:\\d{2}:\\d{2},\\d{3})\\s*-->\\s*(\\d{1,2}:\\d{2}:\\d{2},\\d{3})",
+        "(\\d+:\\d{2}:\\d{2}[.,]\\d{1,3})\\s*-->\\s*(\\d+:\\d{2}:\\d{2}[.,]\\d{1,3})",
     )
     private val INLINE_TAG_REGEX = Regex("<[^>]+>")
-    private val NUMERIC_ENTITY_REGEX = Regex("&#(\\d+);")
-    private val HEX_ENTITY_REGEX = Regex("&#x([0-9a-fA-F]+);")
+    private val HTML_ENTITY_REGEX = Regex("&(#x[0-9a-fA-F]+|#\\d+|amp|lt|gt|quot|apos|nbsp);")
     private val XML_TEXT_REGEX = Regex(
-        "<text[^>]*start=\"([0-9.]+)\"(?:[^>]*dur=\"([0-9.]+)\")?[^>]*>(.*?)</text>",
-        setOf(RegexOption.DOT_MATCHES_ALL),
+        "<text(?=\\s)(?![^>]*/>)([^>]*)>(.*?)</text>",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
     )
     private val XML_SRV3_P_REGEX = Regex(
-        "<p[^>]*t=\"(\\d+)\"(?:[^>]*d=\"(\\d+)\")?[^>]*>(.*?)</p>",
-        setOf(RegexOption.DOT_MATCHES_ALL),
+        "<p(?=\\s)(?![^>]*/>)([^>]*)>(.*?)</p>",
+        setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
     )
+    private val ATTR_START_REGEX = Regex("\\bstart=\"([0-9.]+)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_DUR_REGEX = Regex("\\bdur=\"([0-9.]+)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_T_REGEX = Regex("\\bt=\"(\\d+)\"", RegexOption.IGNORE_CASE)
+    private val ATTR_D_REGEX = Regex("\\bd=\"(\\d+)\"", RegexOption.IGNORE_CASE)
 }

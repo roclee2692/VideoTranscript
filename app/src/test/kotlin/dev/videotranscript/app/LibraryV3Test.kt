@@ -343,4 +343,71 @@ class LibraryV3Test {
             tmpDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun v3_1_0_hardening_durableStoreBlocksPathTraversal_and_commentOnlyImportPreservesExistingTranscript() = runTest {
+        val outerDir = Files.createTempDirectory("vt_traversal_outer").toFile()
+        val transcriptsRoot = java.io.File(outerDir, "transcripts").apply { mkdirs() }
+        val sentinelFile = java.io.File(outerDir, "important_runtime_file.txt").apply { writeText("keep me") }
+        try {
+            val store = DurableTranscriptStore(transcriptsRoot)
+            // Malicious taskId ".." or "." must NEVER delete parent filesDir or transcriptsRoot
+            store.deleteTaskFiles("..")
+            store.deleteTaskFiles(".")
+            assertTrue("Parent directory sentinel file must survive '..' delete", sentinelFile.exists())
+            assertTrue("Transcripts root must survive '.' delete", transcriptsRoot.exists())
+
+            // Comment-only TransferBundle import for an existing videoKey must NOT duplicate or wipe existing transcript
+            val dao = FakeTranscriptHistoryDao()
+            val repo = HistoryRepository(dao, durableStore = store)
+            val analysisRepo = AnalysisRepository(FakeVideoAnalysisCacheDao())
+            val saved = repo.save(makeTranscript("android_orig_1", "dQw4w9WgXcQ", "原视频标题", "完整原字幕正文"))
+            val commentOnlyJson = """
+                {
+                  "schemaVersion": 1,
+                  "exportedAtMs": 1764000000000,
+                  "sourceApp": "VideoTranscript-Web",
+                  "collections": [],
+                  "tags": [],
+                  "records": [{
+                    "recordId": "web_different_id",
+                    "videoKey": "YOUTUBE:dQw4w9WgXcQ:p1",
+                    "metadata": {
+                      "platform": "YOUTUBE",
+                      "videoId": "dQw4w9WgXcQ",
+                      "pageNumber": 1,
+                      "canonicalUrl": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                      "title": "原视频标题"
+                    },
+                    "recordStatus": "NORMAL",
+                    "isFavorite": false,
+                    "isWatchLater": false,
+                    "isLocked": false,
+                    "collectionIds": [],
+                    "tagNames": ["新增标签"],
+                    "transcript": null,
+                    "comments": {
+                      "platform": "YOUTUBE",
+                      "videoId": "dQw4w9WgXcQ",
+                      "sourceMethod": "Web",
+                      "statusNote": "1条",
+                      "rawFetchedCount": 1,
+                      "filteredCount": 1,
+                      "fetchedAtMs": 1764000000000,
+                      "rawComments": [{"commentId": "c1", "videoId": "dQw4w9WgXcQ", "author": "U", "text": "实测有效补充", "likes": 5, "replyCount": 0}],
+                      "curatedComments": [{"commentId": "c1", "videoId": "dQw4w9WgXcQ", "author": "U", "text": "实测有效补充", "likes": 5, "replyCount": 0}]
+                    }
+                  }]
+                }
+            """.trimIndent()
+            assertEquals(1, repo.importTransferBundle(commentOnlyJson, analysisRepo))
+            val all = repo.recentHistory.first()
+            assertEquals("Must not duplicate videoKey row", 1, all.size)
+            assertEquals(saved.taskId, all.single().taskId)
+            assertEquals("完整原字幕正文", repo.loadByTaskId(saved.taskId)?.cleanText)
+            assertTrue(all.single().hasComments)
+        } finally {
+            outerDir.deleteRecursively()
+        }
+    }
 }
