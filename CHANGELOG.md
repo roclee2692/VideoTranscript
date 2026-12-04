@@ -1,5 +1,18 @@
 # Changelog
 
+## [3.0.1] - 2026-12-04
+
+### Bug Fixes & Hardening (Post-V3 Audit)
+- **Android CI Fix**: Replaced obsolete `android-actions/setup-android@v3` (`sdkmanager tools` failure) with direct runner `$ANDROID_HOME` license acceptance and `platforms;android-36` + `build-tools;35.0.0` verification.
+- **Cross-Platform Schema v1 Import Fix (Web/Extension → Android)**: Introduced `TransferTranscriptData` and flexible `analysis: JsonElement?` with `coerceInputValues = true` in `HistoryRepository` so Web/Extension Schema v1 JSON bundles import cleanly into Android without `MissingFieldException`, while preserving `lastUsedAtMs` and Android-to-Android lossless roundtrips.
+- **Browser Extension Self-Hosted Backend Bridge & SPA Injection**: Fixed `background.ts` to properly poll asynchronous `GET /api/tasks/{task_id}` with optional `ACCESS_TOKEN` header; broadened `content_scripts.matches` to `*.youtube.com/*` & `*.bilibili.com/*` and added direct `tab.url` fallback for YouTube/Bilibili SPA navigation.
+- **Backend SSRF, Healthcheck & VTT Parser Hardening**:
+  - Blocked URL userinfo (`@`) and non-standard ports in `url_guard.py`; validated every Bilibili shortlink redirect hop without cookies and restricted `SESSDATA` strictly to `api.bilibili.com`.
+  - Kept `/api/health` accessible (reporting `auth_required`) so Docker `HEALTHCHECK` stays healthy when `ACCESS_TOKEN` is enabled, while protecting `/api/extract` and `/api/tasks/*` with timing-safe `hmac.compare_digest`.
+  - Replaced loose `-->` splitting with strict VTT/SRT timestamp regex and `NOTE`/`STYLE`/`REGION` block skipping (preventing `ValueError`/`IndexError` crashes).
+- **Shared Core & Android Chunking / Full-Text Search**: Fixed `splitIntoChunks` & `splitIntoCopyChunks` to split oversized single lines safely on code-point boundaries; added YouTube srv3 XML `<p t="..." d="...">` parsing and WebVTT `NOTE` filtering in `cleaner.ts`; expanded Android `searchableText` limit from 24k to 500k chars, escaped SQLite `LIKE` wildcards, and preserved tag search in FTS fallback.
+- **Test Report Accuracy**: Aligned `TEST_REPORT.md` port (`8765`), Docker healthcheck details, and updated `v3.0.1` artifact checksums.
+
 ## [3.0.0] - 2026-11-29
 
 ### P0 Android — Subtitle Library, Batch Management, Multi-Video Merge, LRU Auto-Cleanup & Simplified AI

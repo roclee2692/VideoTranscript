@@ -223,10 +223,56 @@ async function extractBilibili(videoId: string, pageNumber: number): Promise<{
   return { metadata, transcript, comments, warnings };
 }
 
+async function extractViaSelfHostedBackend(
+  videoUrl: string,
+  backendUrl: string,
+  backendToken?: string,
+): Promise<{ metadata?: VideoMetadata; transcript?: TranscriptData; comments?: CommentCollection; error?: string }> {
+  const base = backendUrl.trim().replace(/\/+$/, "");
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (backendToken?.trim()) headers.Authorization = `Bearer ${backendToken.trim()}`;
+
+  const createResp = await fetch(`${base}/api/extract`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ url: videoUrl, include_comments: true }),
+  });
+  if (!createResp.ok) {
+    const errText = await createResp.text().catch(() => "");
+    return { error: `HTTP ${createResp.status}${errText ? `: ${errText.slice(0, 120)}` : ""}` };
+  }
+  const created = await createResp.json();
+  const taskId: string | undefined = created?.task_id;
+  if (!taskId) {
+    return { metadata: created?.metadata, transcript: created?.transcript, comments: created?.comments };
+  }
+
+  // Poll asynchronous task endpoint GET /api/tasks/{task_id} up to 90s
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const stResp = await fetch(`${base}/api/tasks/${encodeURIComponent(taskId)}`, { headers });
+    if (!stResp.ok) return { error: `轮询后端任务失败：HTTP ${stResp.status}` };
+    const st = await stResp.json();
+    if (st?.status === "done" && st?.result) {
+      return {
+        metadata: st.result.metadata,
+        transcript: st.result.transcript,
+        comments: st.result.comments,
+      };
+    }
+    if (st?.status === "failed" || st?.status === "cancelled") {
+      return { error: st?.error || (st.status === "cancelled" ? "后端任务已取消" : "后端提取失败") };
+    }
+  }
+  return { error: "等待自部署后端提取超时（超过 90 秒）" };
+}
+
 async function extractYouTube(
   videoId: string,
   youtubeApiKey?: string,
   backendUrl?: string,
+  backendToken?: string,
 ): Promise<{
   metadata: VideoMetadata;
   transcript?: TranscriptData;
@@ -377,16 +423,19 @@ async function extractYouTube(
   } else if (backendUrl?.trim()) {
     // Optional self-hosted backend bridge for zero-key YouTube comments or fallback subtitles
     try {
-      const bResp = await fetch(`${backendUrl.trim().replace(/\/+$/, "")}/api/extract`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url: `https://www.youtube.com/watch?v=${videoId}`, include_comments: true }),
-      });
-      if (bResp.ok) {
-        const bJson = await bResp.json();
-        if (!transcript && bJson.transcript) transcript = bJson.transcript;
-        if (!comments && bJson.comments) comments = bJson.comments;
-        if (bJson.metadata?.title) title = bJson.metadata.title;
+      const bRes = await extractViaSelfHostedBackend(
+        `https://www.youtube.com/watch?v=${videoId}`,
+        backendUrl,
+        backendToken,
+      );
+      if (bRes.error) {
+        warnings.push(`自部署后端提取失败（${backendUrl}）：${bRes.error}`);
+      } else {
+        if (!transcript && bRes.transcript) transcript = bRes.transcript;
+        if (!comments && bRes.comments) comments = bRes.comments;
+        if (bRes.metadata?.title) title = bRes.metadata.title;
+        if (!author && bRes.metadata?.author) author = bRes.metadata.author;
+        if (!durationMs && bRes.metadata?.videoDurationMs) durationMs = bRes.metadata.videoDurationMs;
       }
     } catch (e) {
       warnings.push(`自部署后端连接失败（${backendUrl}）：${(e as Error).message}`);
@@ -419,11 +468,11 @@ async function extractYouTube(
 
 extApi.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.action === "extractVideo") {
-    const { platform, videoId, pageNumber, youtubeApiKey, backendUrl } = message;
+    const { platform, videoId, pageNumber, youtubeApiKey, backendUrl, backendToken } = message;
     const runner =
       platform === "BILIBILI"
         ? extractBilibili(videoId, pageNumber || 1)
-        : extractYouTube(videoId, youtubeApiKey, backendUrl);
+        : extractYouTube(videoId, youtubeApiKey, backendUrl, backendToken);
     runner
       .then((res) => sendResponse({ ok: true, data: res }))
       .catch((err) => sendResponse({ ok: false, error: (err as Error).message || String(err) }));

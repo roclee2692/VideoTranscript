@@ -89,7 +89,7 @@ export function parseRawSubtitle(raw: string): TranscriptSegment[] {
     }
   }
 
-  // 2. YouTube XML timedtext (<text start="..." dur="..."> or <p t="..." d="...">)
+  // 2. YouTube XML timedtext (<text start="..." dur="..."> or srv3 <p t="..." d="...">)
   if (trimmed.startsWith("<")) {
     const cues: TranscriptSegment[] = [];
     const textTagRe = /<text\s+[^>]*start="([^"]+)"(?:[^>]*dur="([^"]+)")?[^>]*>([\s\S]*?)<\/text>/gi;
@@ -101,17 +101,38 @@ export function parseRawSubtitle(raw: string): TranscriptSegment[] {
       if (text) cues.push({ startMs, endMs: startMs + durMs, text });
     }
     if (cues.length > 0) return cues;
+
+    const pTagRe = /<p\s+[^>]*t="(\d+)"(?:[^>]*d="(\d+)")?[^>]*>([\s\S]*?)<\/p>/gi;
+    while ((m = pTagRe.exec(trimmed)) !== null) {
+      const startMs = Number(m[1]);
+      const durMs = Number(m[2] ?? "2000") || 2000;
+      const text = decodeHtmlEntities(m[3].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+      if (text) cues.push({ startMs, endMs: startMs + durMs, text });
+    }
+    if (cues.length > 0) return cues;
   }
 
   // 3. SRT / VTT
+  const vttTimeRe = /^\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}(?:[.,]\d{1,3})?)(?:\s|$)/;
   if (trimmed.includes("-->")) {
     const blocks = trimmed.replace(/\r\n/g, "\n").split(/\n\n+/);
     const cues: TranscriptSegment[] = [];
     for (const block of blocks) {
       const lines = block.split("\n").map((l) => l.trim()).filter(Boolean);
-      const timeIdx = lines.findIndex((l) => l.includes("-->"));
-      if (timeIdx < 0) continue;
-      const [startRaw, endRaw] = lines[timeIdx].split("-->").map((p) => p.trim().split(/\s+/)[0]);
+      if (lines.length === 0) continue;
+      const head = lines[0].toUpperCase();
+      if (head.startsWith("NOTE") || head.startsWith("STYLE") || head.startsWith("REGION")) continue;
+      let match: RegExpMatchArray | null = null;
+      let timeIdx = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const candidate = lines[i].match(vttTimeRe);
+        if (candidate) {
+          match = candidate;
+          timeIdx = i;
+          break;
+        }
+      }
+      if (!match || timeIdx < 0) continue;
       const text = decodeHtmlEntities(
         lines
           .slice(timeIdx + 1)
@@ -122,8 +143,8 @@ export function parseRawSubtitle(raw: string): TranscriptSegment[] {
         .trim();
       if (!text) continue;
       cues.push({
-        startMs: parseTimestampMs(startRaw),
-        endMs: parseTimestampMs(endRaw),
+        startMs: parseTimestampMs(match[1]),
+        endMs: parseTimestampMs(match[2]),
         text,
       });
     }

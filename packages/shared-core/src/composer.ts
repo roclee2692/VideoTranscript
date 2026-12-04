@@ -148,11 +148,37 @@ export function composeMultiVideoMaterial(
 }
 
 export function splitIntoChunks(fullText: string, maxChars = 24_000): string[] {
-  if (fullText.length <= maxChars) return [fullText];
+  const safeMax = Math.max(128, maxChars);
+  if (fullText.length <= safeMax) return [fullText];
+  // Reserve headroom for the chunk header ("【多视频联合材料 第 XX/YY 部分】\n\n")
+  const headerReserve = 40;
+  const bodyBudget = Math.max(64, safeMax - headerReserve);
   const chunks: string[] = [];
   let buf = "";
+
+  const pushOversizedLine = (line: string) => {
+    const codePoints = Array.from(line);
+    let piece = "";
+    for (const cp of codePoints) {
+      if (piece.length + cp.length > bodyBudget) {
+        chunks.push(piece);
+        piece = "";
+      }
+      piece += cp;
+    }
+    if (piece) buf = piece + "\n";
+  };
+
   for (const line of fullText.split("\n")) {
-    if (buf && buf.length + line.length + 1 > maxChars) {
+    if (line.length > bodyBudget) {
+      if (buf.trim()) {
+        chunks.push(buf.trimEnd());
+        buf = "";
+      }
+      pushOversizedLine(line);
+      continue;
+    }
+    if (buf && buf.length + line.length + 1 > bodyBudget) {
       chunks.push(buf.trimEnd());
       buf = "";
     }

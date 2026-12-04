@@ -22,16 +22,27 @@ def test_url_guard_allows_official_video_hosts_and_blocks_ssrf() -> None:
         "http://169.254.169.254/latest/meta-data/",
         "https://evil.example.com/watch?v=123",
         "file:///etc/passwd",
+        "https://youtube.com:8080/watch?v=dQw4w9WgXcQ",
+        "http://b23.tv:22/",
+        "https://attacker@www.youtube.com/watch?v=dQw4w9WgXcQ",
     ]:
         with pytest.raises(ValueError):
             extract_and_validate_video_url(bad)
 
 
 def test_subtitle_cleaning_and_comment_curation() -> None:
-    vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\n你好世界\n\n00:00:02.000 --> 00:00:04.000\n你好世界今天测一下"
+    vtt = (
+        "WEBVTT\n\n"
+        "NOTE this arrow A --> B should be ignored\nignored comment body\n\n"
+        "00:00:01.000 --> 00:00:03.000\n你好世界\n\n"
+        "00:00:02.000 --> 00:00:04.000\n你好世界今天测一下\n\n"
+        "Foo --> Bar\nmalformed block\n\n"
+        "00:01.000 -->\nempty end timestamp"
+    )
     cues, clean = deduplicate_cues(parse_vtt_or_json3(vtt))
     assert len(cues) == 1
     assert "今天测一下" in clean
+    assert "ignored comment" not in clean
 
     curated = curate_comments([
         {"commentId": "1", "text": "25万页是玩笑话", "likes": 200, "isPinned": True, "author": "@Author"},
@@ -41,11 +52,23 @@ def test_subtitle_cleaning_and_comment_curation() -> None:
     assert [c["commentId"] for c in curated] == ["1", "3"]
 
 
-def test_fastapi_health_and_validation() -> None:
+def test_fastapi_health_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     client = TestClient(app)
     r = client.get("/api/health")
     assert r.status_code == 200
     assert r.json()["status"] == "ok"
+    assert r.json()["auth_required"] is False
+
+    # Docker HEALTHCHECK must keep succeeding even when ACCESS_TOKEN is set,
+    # while protected endpoints strictly require Bearer token.
+    monkeypatch.setenv("ACCESS_TOKEN", "test-secret-token")
+    r_auth = client.get("/api/health")
+    assert r_auth.status_code == 200
+    assert r_auth.json()["auth_required"] is True
+    assert client.post("/api/extract", json={"url": "https://youtu.be/jKpwmBlrVkM"}).status_code == 401
+    assert client.get("/api/tasks/nonexistent").status_code == 401
+    assert client.get("/api/tasks/nonexistent", headers={"Authorization": "Bearer test-secret-token"}).status_code == 404
+    monkeypatch.delenv("ACCESS_TOKEN", raising=False)
 
     bad = client.post("/api/extract", json={"url": "http://127.0.0.1:9999/secret"})
     assert bad.status_code == 400

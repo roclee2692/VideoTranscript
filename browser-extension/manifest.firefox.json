@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "VideoTranscript — 字幕提取与 AI 观看决策助手",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "本地提取 B站/YouTube 真实字幕与精选评论，管理多视频资料库，一键拼接 11 套 AI 分析模板并复制。",
   "permissions": ["storage", "activeTab"],
   "host_permissions": [
@@ -50,8 +50,8 @@
   "content_scripts": [
     {
       "matches": [
-        "https://*.bilibili.com/video/*",
-        "https://*.youtube.com/watch*"
+        "https://*.bilibili.com/*",
+        "https://*.youtube.com/*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

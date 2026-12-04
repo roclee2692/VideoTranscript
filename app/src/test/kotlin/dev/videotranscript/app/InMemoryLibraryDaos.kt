@@ -52,7 +52,7 @@ open class FakeTranscriptHistoryDao(
         backing.values.count { it.videoKey == videoKey }
 
     override suspend fun searchMatchingTaskIds(ftsQuery: String, likeQuery: String): List<String> {
-        val q = likeQuery.trim()
+        val q = likeQuery.trim().replace("\\%", "%").replace("\\_", "_").replace("\\\\", "\\")
         val matchedTagIds = tags.values.filter { it.name.contains(q, ignoreCase = true) }.map { it.id }.toSet()
         val taggedTaskIds = tagRefs.filter { it.tagId in matchedTagIds }.map { it.taskId }.toSet()
         return backing.values
