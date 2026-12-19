@@ -4,11 +4,11 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20Chrome%20%7C%20Edge%20%7C%20Firefox%20%7C%20Web%20%2F%20Docker-brightgreen)](https://github.com/roclee2692/VideoTranscript/releases/latest)
 
-[English Documentation](./README_EN.md) | [发行版下载 (Releases)](https://github.com/roclee2692/VideoTranscript/releases/latest) | [浏览器扩展安装指南](./docs/EXTENSION_INSTALL.md) | [Web 自部署指南](./docs/SELF_HOSTING.md) | [参与贡献](./CONTRIBUTING.md) | [第三方许可清单](./THIRD_PARTY_LICENSES.md) | [真实测试报告](./TEST_REPORT.md)
+[中文](./README.md) · [English](./README_EN.md) · [Deutsch](./README_DE.md) | [发行版下载 (Releases)](https://github.com/roclee2692/VideoTranscript/releases/latest) | [浏览器扩展安装指南](./docs/EXTENSION_INSTALL.md) | [Web 自部署指南](./docs/SELF_HOSTING.md) | [参与贡献](./CONTRIBUTING.md) | [第三方许可清单](./THIRD_PARTY_LICENSES.md) | [历史测试报告（v3.0.2）](./TEST_REPORT.md)
 
 免费、开源（GPL-3.0）、本地优先、无广告、无付费墙的视频字幕提取、资料库管理与 AI 观看决策助手。
 
-> **核心理念**：不是鼓励你看更多视频，而是帮你以最低的时间成本判断「值不值得看、该看哪几分钟」，再把干净完整的字幕与精选评论一键交给任意你正在使用的 AI 工具。
+> **核心理念**：不是鼓励你看更多视频，而是帮你以最低的时间成本判断「值不值得看、该看哪几分钟」，再把清洗后的字幕与精选评论整理成可复制的 AI 提示词。
 
 ---
 
@@ -30,16 +30,18 @@
   - 左滑删除（Snackbar 一键撤销）、右滑重点收藏；每条卡片提供可见 `⋮` 菜单作为手势替代；
   - 长按进入多选模式：支持全选/反选、批量收藏、批量待看、批量移入分组、批量打标签、批量导出与基于稳定 UUID 的精确批量删除（绝不因排序变化误删）；
   - 删除分组默认**只删分组关系、绝不删视频字幕**。
-- **多视频联合处理**：选中多个视频或整组，自由勾选字幕/精选评论/元数据/已有分析/模板，严格隔离每个视频的标题、链接、分 P 与时间戳；显示实时字符与 Token 估算（标注 ±20% 误差）；超长时支持分批复制、Markdown 或 TXT 文件导出。
+- **多视频联合处理**：选中多个视频或整组，自由勾选字幕/精选评论/元数据/已有分析/模板，严格隔离每个视频的标题、链接、分 P 与时间戳；显示字符数与基于字符数的粗略 Token 估计；分批复制按文本长度切分，不保证符合目标模型的上下文限制；支持 Markdown/TXT 导出。
 - **LRU 自动清理与存储保护（默认关闭）**：
   - 支持永久保留、按普通记录上限（50 / 100 / 200 / 自定义）或按保存期限（30 / 60 / 90 天 / 自定义）清理；
   - 重点收藏、待看、手动锁定及正在提取/分析/导出的记录默认受保护，**不计入普通记录上限**；
   - 仅在用户真实查看、复制、编辑、导出或分析时更新 `lastUsedAtMs`，列表刷新绝不污染 LRU。
-- **简化的默认 AI 交互（免登录 / 免 API Key）**：
+- **在本地整理 AI 输入（无需 VideoTranscript 账号或 API Key）**：
   - 内置 **11 套可编辑分析模板**（默认综合决策、核心总结、深度分析、精选评论、事实核查、标题党识别、观看价值、目的匹配、关键片段、多视频对比、学习笔记）；
-  - 一键拼接提示词 + 字幕 + 精选评论 → 直接分享或复制并跳转本机原生 AI 客户端（豆包、千问、DeepSeek、腾讯元宝、Kimi、ChatGPT、Gemini、Claude、Grok、NotebookLM、系统分享）；超长文本自动转文件分享防截断；
+  - 一键拼接提示词 + 字幕 + 精选评论 → 直接分享或复制并跳转本机原生 AI 客户端（豆包、千问、DeepSeek、腾讯元宝、Kimi、ChatGPT、Gemini、Claude、Grok、NotebookLM、系统分享）；长文本可尝试文件分享；目标应用仍可能需要登录、付费或限制输入。
   - 保留**可选**应用内 DeepSeek / OpenAI 兼容 API 直连（带连接测试、错误自愈与每日调用上限）。
-- **跨端 JSON 资料交换（Schema v1）**：与浏览器扩展、Web 端互通，无需账号系统和云同步。
+- **跨端 JSON 资料交换（Schema v1）**：在 Android、浏览器扩展与 Web 端之间交换资料库记录，无需账号或云同步。这不是完整备份：跨端迁移时既有 AI 分析可能无法查看或使用，请保留原库并在目标端单独核对。
+
+- **Android 字幕导出**：SRT/WebVTT 从清洗后的字幕生成，时间段边界可能变化；原始导出保留源载荷，格式不一定是 SRT/WebVTT。
 
 ### 2. 跨浏览器扩展（P1 · `browser-extension/`）
 - 单套 TypeScript + React + Dexie.js 源码同时构建 **Chrome/Edge MV3** 与 **Firefox MV3** 安装包；
@@ -81,11 +83,15 @@ docker compose up -d
 
 ## 发行版下载（Releases）
 
-前往 [GitHub Releases](https://github.com/roclee2692/VideoTranscript/releases/latest) 直接下载预构建安装包：
+在 [最新发行版的 Assets](https://github.com/roclee2692/VideoTranscript/releases/latest) 下载：
 
-- **Android ARM64 安装包**：`VideoTranscript-v3.0.0-arm64-v8a-release.apk`
-- **Chrome / Edge 浏览器扩展**：`videotranscript-extension-chromium-v3.0.0.zip`（见 [安装指南](./docs/EXTENSION_INSTALL.md)）
-- **Firefox 浏览器扩展**：`videotranscript-extension-firefox-v3.0.0.zip`（见 [安装指南](./docs/EXTENSION_INSTALL.md)）
+- **Android**：ARM64 APK，最低 Android 8.0（API 26）。
+- **Chrome / Edge**：下载 Chromium ZIP，解压后加载包含 `manifest.json` 的目录。源码检出不带 `dist`；也可先在本地构建。
+- **Firefox**：下载 Firefox ZIP，按[安装指南](./docs/EXTENSION_INSTALL.md)临时加载；重启浏览器后需重新加载。
+
+## 验证范围
+
+发布提交 `11fc66e` 的检查：[Android CI](https://github.com/roclee2692/VideoTranscript/actions/runs/47264687721) · [Extension CI](https://github.com/roclee2692/VideoTranscript/actions/runs/47264687813) · [Web / Backend / Docker CI](https://github.com/roclee2692/VideoTranscript/actions/runs/47264939683)。覆盖 Android 测试与打包、扩展测试与打包、Web 构建与后端测试、双架构镜像构建。[历史真机报告](./TEST_REPORT.md)测试的是 Redmi K80 上的 v3.0.2，不是新版真机或浏览器验收。镜像构建不等于 Compose 运行测试。
 
 ---
 
