@@ -4,11 +4,11 @@
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](./LICENSE)
 [![Platforms](https://img.shields.io/badge/Platforms-Android%20%7C%20Chrome%20%7C%20Edge%20%7C%20Firefox%20%7C%20Web%20%2F%20Docker-brightgreen)](https://github.com/roclee2692/VideoTranscript/releases/latest)
 
-[中文文档](./README.md) | [Latest Releases](https://github.com/roclee2692/VideoTranscript/releases/latest) | [Browser Extension Install Guide](./docs/EXTENSION_INSTALL.md) | [Self-Hosting Guide](./docs/SELF_HOSTING.md) | [Contributing](./CONTRIBUTING.md) | [Third-Party Licenses](./THIRD_PARTY_LICENSES.md) | [Test Report](./TEST_REPORT.md)
+[中文](./README.md) · [English](./README_EN.md) · [Deutsch](./README_DE.md) | [Latest Releases](https://github.com/roclee2692/VideoTranscript/releases/latest) | [Browser Extension Install Guide](./docs/EXTENSION_INSTALL.md) | [Self-Hosting Guide](./docs/SELF_HOSTING.md) | [Contributing](./CONTRIBUTING.md) | [Third-Party Licenses](./THIRD_PARTY_LICENSES.md) | [Historical Test Report (v3.0.2)](./TEST_REPORT.md)
 
 Free, open-source (**GPL-3.0**), local-first, ad-free, paywall-free video subtitle library, curated comment extractor, and AI watch-decision assistant for **Bilibili** and **YouTube**.
 
-> **Philosophy**: Help you spend less time on low-value videos by extracting clean subtitles & curated comments, organizing them locally, and composing ready-to-paste AI prompts for whichever AI app you already use.
+> **Philosophy**: Help you spend less time on low-value videos by extracting clean subtitles & curated comments, organizing them locally, and preparing prompts you can copy to an AI app of your choice.
 
 ---
 
@@ -30,10 +30,12 @@ Free, open-source (**GPL-3.0**), local-first, ad-free, paywall-free video subtit
   - Material 3 `SwipeToDismissBox` (swipe left to delete with Snackbar Undo, swipe right to favorite) + visible overflow menu alternative on every card;
   - Long-press multi-select contextual toolbar: batch favorite, watch-later, assign collection, add tags, export JSON, or delete strictly by stable UUID `taskId`;
   - Deleting a collection removes only collection memberships and **never deletes videos**.
-- **Multi-Video Joint Processing**: Combine multiple videos or an entire collection with strict per-video attribution (title, URL, part number, transcript, curated comments, timestamps), live character & token estimate (`±20%`), chunked copy, and Markdown/TXT export.
+- **Multi-Video Joint Processing**: Combine multiple videos or an entire collection with strict per-video attribution (title, URL, part number, transcript, curated comments, timestamps), character counts, a rough character-based token estimate, length-based chunking, and Markdown/TXT export. Chunking does not enforce the destination model's context limit.
 - **LRU Auto-Cleanup (OFF by Default)**: Optional count-based (50/100/200/custom normal records) or age-based (30/60/90/custom days) LRU cleanup inside Room transactions; Favorites, Watch Later, Locked, and active extracting/analyzing/exporting tasks are strictly protected and excluded from the normal cap.
-- **Simplified AI Forwarding (Zero API Key Required)**: 11 built-in editable analysis templates combined automatically with subtitles & curated comments for 1-tap copy or direct handoff to native AI apps (Doubao, Qianwen, DeepSeek, Yuanbao, Kimi, ChatGPT, Gemini, Claude, Grok, NotebookLM, System Share), plus optional in-app DeepSeek / OpenAI-compatible API.
-- **Unified Cross-Platform Transfer JSON (Schema v1)**: Exchange libraries losslessly across Android, Browser Extension, and Web App without accounts or cloud sync.
+- **Prepare AI input locally (no VideoTranscript account or API key)**: 11 built-in editable analysis templates combined automatically with subtitles & curated comments for 1-tap copy or direct handoff to native AI apps (Doubao, Qianwen, DeepSeek, Yuanbao, Kimi, ChatGPT, Gemini, Claude, Grok, NotebookLM, System Share), plus optional in-app DeepSeek / OpenAI-compatible API. The destination app can still require an account, charge for usage, or impose its own input limits.
+- **Unified Cross-Platform Transfer JSON (Schema v1)**: Exchange library records across Android, browser extension, and Web without an account or cloud sync. This is not a full backup: saved AI analyses may not be available after import. Keep the source library and verify analyses on the destination.
+
+- **Android subtitle export:** SRT/WebVTT are generated from cleaned cues; cue boundaries can change. Raw export keeps the source payload, which may be in another format.
 
 ### Browser Extension (Chrome, Edge, Firefox)
 - Built from one TypeScript + React + Dexie.js codebase into Chromium MV3 (`dist/chromium`) and Firefox MV3 (`dist/firefox`) bundles.
@@ -49,11 +51,15 @@ Free, open-source (**GPL-3.0**), local-first, ad-free, paywall-free video subtit
 
 ## Downloads (Releases)
 
-Grab prebuilt artifacts directly from [GitHub Releases](https://github.com/roclee2692/VideoTranscript/releases/latest):
+Find the Android APK and both browser ZIPs under [Assets in the latest release](https://github.com/roclee2692/VideoTranscript/releases/latest):
 
-- **Android ARM64 APK**: `VideoTranscript-v3.0.0-arm64-v8a-release.apk`
-- **Chrome / Edge MV3 Extension**: `videotranscript-extension-chromium-v3.0.0.zip`
-- **Firefox MV3 Extension**: `videotranscript-extension-firefox-v3.0.0.zip`
+- **Android**: ARM64 APK, Android 8.0 (API 26) or later.
+- **Chrome / Edge**: Extract the Chromium ZIP, then load the folder containing `manifest.json`. The checkout does not include `dist`; a local build is another option.
+- **Firefox**: Load the Firefox ZIP temporarily using the [install guide](./docs/EXTENSION_INSTALL.md). Reload it after restarting Firefox.
+
+## Verification scope
+
+Release commit `11fc66e`: [Android CI](https://github.com/roclee2692/VideoTranscript/actions/runs/47264687721) · [Extension CI](https://github.com/roclee2692/VideoTranscript/actions/runs/47264687813) · [Web / Backend / Docker CI](https://github.com/roclee2692/VideoTranscript/actions/runs/47264939683). These runs cover Android tests and packaging, extension tests and packaging, Web build and backend tests, and a two-architecture image build. The [historical Redmi K80 report](./TEST_REPORT.md) covers v3.0.2, not current hands-on acceptance. An image build does not test a running Compose deployment.
 
 ---
 
